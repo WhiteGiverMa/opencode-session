@@ -199,6 +199,29 @@ export function isSessionRunning(session: SessionInfo): boolean {
   return !isSessionIdle(session)
 }
 
+/**
+ * OpenCode starts an automation's `{ subagent }` target as a child session with
+ * a `ses_aut_*` ID; that run finishes quietly and never reports to its parent,
+ * unlike an ordinary child session (`Automation.isRunSession`).
+ */
+export function isAutomationRunSessionID(sessionID: string): boolean {
+  return sessionID.startsWith("ses_aut_")
+}
+
+/**
+ * Mirrors OpenCode's native subagent report predicate (v2.3.0+): an ordinary
+ * child session reports its final assistant reply to `parentID` and wakes the
+ * parent when a turn finishes, while detached sessions and `ses_aut_*`
+ * automation runs never do. Returns the session that receives that native
+ * report, if any.
+ */
+export function resolveNativeAutoReportParentID(
+  sessionID: string,
+  parentID: string | null | undefined,
+): string | null {
+  return parentID && !isAutomationRunSessionID(sessionID) ? parentID : null
+}
+
 export function createSessionHub(host: SessionHubHost): SessionHub {
   const sessionMetaCache = new Map<string, O3pSessionMeta | null>()
   const hubMetaCache = new Map<string, O3pSessionHubMeta>()
@@ -780,8 +803,9 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
           "Code Mode `tools.session.*` manages child, aside, and peer sessions in one JS `execute` call.",
           "- Discover nodes with `tools.session.peers({})`; `tools.session.create(...)` stages an ID in memory (materialized only on first `send`), or pass `create: { agent, title }` directly to `send`.",
           "- `tools.session.send({ to, create, message, delivery })`: `wake` triggers/steers a turn immediately (auto-downgrades to `park` past hop limit); `park` queues silently for next turn.",
+          "- Direct child sessions (`parentID === self`: the default for `create`, and `/sub` relative to root; excluding `ses_aut_*` automation runs) auto-report their final assistant reply to `parentID` and wake it when a turn finishes — no `watch` or manual child `send` needed; `watch` on a direct child is a safe no-op returning `coveredByNativeReport: true`.",
+          "- Detached sessions (`parentID: null`), `/btw` forks, peers, non-parent watchers (e.g. watching a grandchild), and `ses_aut_*` automation runs do NOT auto-report to you; use `tools.session.watch({ target, once, delivery })` or `tools.session.wait({ sessionID })` + `read`.",
           "- Zero implicit context leakage: `send` transmits ONLY your explicit `message` string; recipients pull transcripts on demand via `tools.session.read`.",
-          "- Subscribe to completion via `tools.session.watch({ target, once, delivery })` or block synchronously via `tools.session.wait({ sessionID })`.",
           "</o3p-session-os>",
         ].join("\n"),
       })
@@ -799,6 +823,7 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
 
     const snapshot = Array.from(watchers.values())
     const targetSession = await host.session.get({ sessionID: event.sessionID }).catch(() => null)
+    const nativeParentID = resolveNativeAutoReportParentID(event.sessionID, targetSession?.parentID)
     const targetMeta = targetSession ? parseSessionMeta(targetSession.metadata) : await getSessionMeta(event.sessionID)
     const title = targetSession?.title ?? targetMeta?.label ?? event.sessionID
     const agent = targetSession?.agent ?? "assistant"
@@ -812,6 +837,17 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
     ].join("\n")
 
     for (const watch of snapshot) {
+      // OpenCode core already delivers `<background-result kind="subagent">`
+      // to the native parent; a persisted watch for that same parent would
+      // duplicate the report, so drop it instead of sending another notice.
+      if (nativeParentID !== null && watch.watcherID === nativeParentID) {
+        await removeWatch({
+          watcherID: watch.watcherID,
+          targetID: event.sessionID,
+        }).catch(() => 0)
+        continue
+      }
+
       await host.session.synthetic({
         sessionID: watch.watcherID,
         text: noticeText,

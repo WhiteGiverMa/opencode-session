@@ -18,11 +18,11 @@ OpenCode v2 的统一会话协同插件（`o3p.session`）：把 `/btw` 升级�
 - **Code Mode `tools.session.*` 会话操作系统**：
   - 核心原语默认启用 `pinned: true`，在 `# Code Mode` 目录中直接内联展示完整 TypeScript 调用签名，支持在 `execute` 中用 JavaScript 并发编排。
   - **切片检视组**：`list`、`info`、`read`（支持正负数 `offset` 与正负数 `limit` 正反向按条数切片，独立开关 `includeTools` 与 `includeReasoning`）、`search`（字面子串检索）。
-  - **传呼与关注组**：`create`（默认惰性预铸 `ses_...` ID，首次 `send` 时才真正落库，避免产生空壳会话）、`peers`、`send`（支持向已有/预铸 ID 发送或通过 `create: { agent, title }` 一步创建并发送；仅传输显式 `message` 文本，零隐式上下文泄漏；区分 `wake` 立即唤醒与 `park` 随轮挂入；连续自动唤醒超过 3 跳自动降级为 `park` 防止后台死循环且不丢消息）、`watch`、`unwatch`、`wait`。
+  - **传呼与关注组**：`create`（默认惰性预铸 `ses_...` ID，首次 `send` 时才真正落库，避免产生空壳会话）、`peers`、`send`（支持向已有/预铸 ID 发送或通过 `create: { agent, title }` 一步创建并发送；直属子会话 `parentID === 当前会话`（`create` 默认，含 `/sub`）结束轮次时会自动向父会话回报最终回复并唤醒父会话，无需重复 `send` 或 `watch`；无父独立会话（`parentID: null`）、`/btw` 分身、平级会话与 `ses_aut_*` 自动化子会话不会自动回报给发送方；仅传输显式 `message` 文本，零隐式上下文泄漏；区分 `wake` 立即唤醒与 `park` 随轮挂入；连续自动唤醒超过 3 跳自动降级为 `park` 防止后台死循环且不丢消息）、`watch`（订阅无父独立会话、`/btw` 分身、平级或孙级会话完成通知；对直属子会话调用会安全空转并返回 `coveredByNativeReport: true`，不重复注册）、`unwatch`、`wait`。
 
 ## 安装与构建
 
-需要 Bun `>= 1.3` 与 OpenCode v2（类型基线 `@opencode/plugin` `2.3.0`，兼容 `>= 2.2.0`）。
+需要 Bun `>= 1.3` 与 OpenCode v2（类型基线 `@opencode/plugin` `2.3.0`，兼容 `>= 2.3.0`）。
 
 ```bash
 bun install

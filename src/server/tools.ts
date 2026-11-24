@@ -9,7 +9,7 @@ import {
   type PluginConfig,
   type SqliteSessionReader,
 } from "../contract.ts"
-import { isSessionRunning, parseSessionMeta, type SessionHub } from "./hub.ts"
+import { isSessionRunning, parseSessionMeta, resolveNativeAutoReportParentID, type SessionHub } from "./hub.ts"
 import type { SessionMessenger } from "./messenger.ts"
 
 export interface RegisterSessionToolsOptions {
@@ -173,6 +173,7 @@ const WatchOutputSchema = Schema.Struct({
   targetID: Schema.String,
   delivery: DeliveryMode,
   once: Schema.Boolean,
+  coveredByNativeReport: Schema.Boolean,
 })
 
 const ListInputSchema = Schema.Struct({
@@ -449,7 +450,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "send",
       description:
-        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. Transmits ONLY the explicit message string.",
+        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
       input: SendInputSchema,
       output: SendOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
@@ -575,12 +576,31 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "watch",
       description:
-        "Subscribe to completion (experimental.idle) of a target session. When it finishes a turn, its latest assistant reply is delivered to the current session via 'wake' or 'park'. Use once=true for one-shot background delegation.",
+        "Subscribe to completion (experimental.idle) of a detached (`parentID: null`), `/btw`, peer, grandchild, or `ses_aut_*` session. Direct children (`parentID === currentSession`) already auto-report their final reply to the current session when idle, so a watch on a direct child is a safe no-op returning `coveredByNativeReport: true` instead of registering a duplicate watch.",
       input: WatchInputSchema,
       output: WatchOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
       execute: async (input, context) => {
         const targetID = await hub.resolveTargetSessionID(context.sessionID, input.target)
+        const staged = hub.getStagedSession(targetID)
+        const targetParentID = staged
+          ? staged.parentID
+          : ((await sessionApi.get({ sessionID: targetID }).catch(() => null))?.parentID ?? null)
+        if (resolveNativeAutoReportParentID(targetID, targetParentID) === context.sessionID) {
+          // OpenCode already reports this child to us natively. Purge any watch
+          // persisted by an older version instead of delivering twice.
+          await hub.removeWatch({ watcherID: context.sessionID, targetID }).catch(() => 0)
+          return {
+            output: {
+              watcherID: context.sessionID,
+              targetID,
+              delivery: input.delivery ?? "wake",
+              once: input.once ?? false,
+              coveredByNativeReport: true,
+            },
+            content: `Direct child ${targetID} already auto-reports its final reply to ${context.sessionID} natively when idle; skipped duplicate watch registration.`,
+          }
+        }
         const record = await hub.addWatch({
           watcherID: context.sessionID,
           targetID,
@@ -593,6 +613,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             targetID: record.targetID,
             delivery: record.delivery,
             once: record.once,
+            coveredByNativeReport: false,
           },
           content: `Watching ${record.targetID} (delivery=${record.delivery}, once=${record.once}).`,
         }

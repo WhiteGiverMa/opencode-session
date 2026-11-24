@@ -18,11 +18,11 @@ Unified session collaboration plugin (`o3p.session`) for OpenCode v2: upgrades `
 - **Code Mode `tools.session.*` Namespace**:
   - Core primitives use `pinned: true` so their TypeScript signatures appear inline in the `# Code Mode` catalog without requiring a discovery round-trip.
   - **Inspection**: `list`, `info`, `read` (positive/negative `offset` and `limit` slicing, plus `includeTools` and `includeReasoning` switches), and literal `search`.
-  - **Lifecycle & Messaging**: `create` (stages a valid `ses_...` ID in memory and materializes into the store only upon its first `send`), `peers`, `send` (supports sending to existing/staged IDs or inline `create: { agent, title }`; transmits only the explicit `message` string with zero implicit transcript leakage; supports `wake` vs `park` delivery and automatic downgrade to `park` after `maxWakeHops = 3`), `watch`, `unwatch`, and `wait`.
+  - **Lifecycle & Messaging**: `create` (stages a valid `ses_...` ID in memory and materializes into the store only upon its first `send`), `peers`, `send` (supports sending to existing/staged IDs or inline `create: { agent, title }`; direct children with `parentID === currentSession` (`create` default, including `/sub`) automatically report their final reply to the parent and wake it at turn end, so neither `watch` nor a manual child `send` is needed, while detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not auto-report to the sender; transmits only the explicit `message` string with zero implicit transcript leakage; supports `wake` vs `park` delivery and automatic downgrade to `park` after `maxWakeHops = 3`), `watch` (subscribes to detached, `/btw`, peer, or grandchild completion; on a direct child it is a safe no-op returning `coveredByNativeReport: true` instead of registering a duplicate), `unwatch`, and `wait`.
 
 ## Installation & Build
 
-Requires Bun `>= 1.3` and OpenCode v2 (`@opencode/plugin` `2.3.0` types, compatible with `>= 2.2.0`).
+Requires Bun `>= 1.3` and OpenCode v2 (`@opencode/plugin` `2.3.0` types, compatible with `>= 2.3.0`).
 
 ```bash
 bun install

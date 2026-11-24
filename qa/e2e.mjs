@@ -262,6 +262,8 @@ async function main() {
     // AND executes Code Mode script calling create -> send -> watch -> peers -> read!
     const rootSession = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Root Main" })).json.data
 
+    plans.set("direct_child_worker", [{ text: "DIRECT_CHILD_AUTO_REPORT_99" }])
+    plans.set("direct_child_inline", [{ text: "DIRECT_CHILD_INLINE_77" }])
     plans.set("child_worker", [{ text: "CHILD_DELEGATED_RESULT_42" }])
     plans.set("codemode_e2e", [
       {
@@ -270,18 +272,50 @@ async function main() {
             name: "execute",
             args: {
               code: `
-                const created = await tools.session.create({ agent: "explore", title: "QA Child" });
-                await tools.session.watch({ target: created.sessionID, once: true, delivery: "park" });
+                // 1) Habitual UNGUARDED create -> watch -> send -> wait on a direct child.
+                const direct = await tools.session.create({ agent: "explore", title: "QA Direct Staged" });
+                const directWatch = await tools.session.watch({ target: direct.sessionID, once: true });
+                const directSend = await tools.session.send({
+                  to: direct.sessionID,
+                  message: "QA_CASE=direct_child_worker Report staged child",
+                  delivery: "wake"
+                });
+                await tools.session.wait({ sessionID: direct.sessionID });
+
+                // 2) Inline send({ create }) -> watch -> wait: direct child watch is still a covered no-op.
+                const inline = await tools.session.send({
+                  create: { agent: "explore", title: "QA Direct Inline" },
+                  message: "QA_CASE=direct_child_inline Report inline child",
+                  delivery: "wake"
+                });
+                const inlineWatch = await tools.session.watch({ target: inline.toSessionID, once: true });
+                await tools.session.wait({ sessionID: inline.toSessionID });
+
+                // 3) Detached session (parentID: null): watch delivers a real completion notice.
+                const detached = await tools.session.create({ agent: "explore", title: "QA Detached", parentID: null });
+                const detachedWatch = await tools.session.watch({ target: detached.sessionID, once: true, delivery: "park" });
                 const sent = await tools.session.send({
-                  to: created.sessionID,
+                  to: detached.sessionID,
                   message: "QA_CASE=child_worker Compute 6*7",
                   delivery: "wake"
                 });
-                await tools.session.wait({ sessionID: created.sessionID });
+                await tools.session.wait({ sessionID: detached.sessionID });
+
                 const peerInfo = await tools.session.peers({});
-                const sliced = await tools.session.read({ sessionID: created.sessionID, offset: -5, limit: 5 });
+                const sliced = await tools.session.read({ sessionID: detached.sessionID, offset: -5, limit: 5 });
                 const listOut = await tools.session.list({});
-                return { createdID: created.sessionID, sentMethod: sent.method, peersCount: peerInfo.peers.length, slicedCount: sliced.totalMessages, listedCount: listOut.items.length };
+                return {
+                  directCovered: directWatch.coveredByNativeReport,
+                  inlineCovered: inlineWatch.coveredByNativeReport,
+                  detachedCovered: detachedWatch.coveredByNativeReport,
+                  directSendMethod: directSend.method,
+                  inlineSendMethod: inline.method,
+                  createdID: detached.sessionID,
+                  sentMethod: sent.method,
+                  peersCount: peerInfo.peers.length,
+                  slicedCount: sliced.totalMessages,
+                  listedCount: listOut.items.length
+                };
               `,
             },
           },
@@ -310,17 +344,63 @@ async function main() {
     const mainSecondCap = captures.filter((c) => c.caseName === "codemode_e2e").at(-1)
     const toolResultMsg = mainSecondCap.messages.find((m) => m.role === "tool")
     const toolText = typeof toolResultMsg?.content === "string" ? toolResultMsg.content : JSON.stringify(toolResultMsg?.content)
-    assert(toolText.includes("sentMethod"), `Code Mode result should succeed, got: ${toolText}`)
-    assert(toolText.includes('"sentMethod":"prompt"') || toolText.includes('"sentMethod": "prompt"'), "Empty child first message should route via prompt")
-    console.log("[pass] 3. Code Mode execute ran create + watch + send + wait + peers + read + list end-to-end")
+    assert(toolText.includes("directCovered"), `Code Mode result should succeed, got: ${toolText}`)
+    for (const expected of [
+      '"directCovered":true',
+      '"inlineCovered":true',
+      '"detachedCovered":false',
+      '"sentMethod":"prompt"',
+    ]) {
+      assert(
+        toolText.includes(expected) || toolText.includes(expected.replace(":", ": ")),
+        `Code Mode result should contain ${expected}, got: ${toolText}`,
+      )
+    }
 
-    // During `codemode_e2e`, rootSession was actively running its turn when child finished,
-    // so OpenCode's runner consumed the parked notice right into step 2 ("along-with-turn"!)
-    assert(
-      JSON.stringify(mainSecondCap.messages).includes("CHILD_DELEGATED_RESULT_42"),
-      "along-with-turn parked watch notice was delivered right into the next active step of rootSession",
+    const messageText = (m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))
+    const mainTexts = mainSecondCap.messages.map(messageText)
+    const backgroundReports = mainTexts.filter((t) => t.includes('<background-result kind="subagent"'))
+    const watchNotices = mainTexts.filter((t) => t.includes("<session_watch_notice"))
+    assert.equal(
+      backgroundReports.filter((t) => t.includes("DIRECT_CHILD_AUTO_REPORT_99")).length,
+      1,
+      "direct child final text must arrive in exactly one <background-result kind=\"subagent\"> report",
     )
-    console.log("[pass] 4a. watch(delivery='park') delivered notice along-with-turn during active execution")
+    assert.equal(
+      watchNotices.filter((t) => t.includes("DIRECT_CHILD_AUTO_REPORT_99")).length,
+      0,
+      "direct child must never also deliver a duplicate <session_watch_notice>",
+    )
+    assert.equal(
+      watchNotices.filter((t) => t.includes("CHILD_DELEGATED_RESULT_42")).length,
+      1,
+      "detached session result must arrive in exactly one <session_watch_notice>",
+    )
+
+    const directChildCap = captures.find((c) => c.caseName === "direct_child_worker")
+    const directChildTexts = (directChildCap?.messages ?? []).map(messageText).join("\n")
+    assert(directChildTexts.includes("<session_message_notice>"), "Direct child envelope must carry a session_message_notice")
+    assert(
+      directChildTexts.includes(
+        "Your final assistant response at the end of this turn is automatically reported back to your parent session",
+      ),
+      "Direct child envelope must state automatic parent reporting",
+    )
+    const inlineChildCap = captures.find((c) => c.caseName === "direct_child_inline")
+    assert(
+      (inlineChildCap?.messages ?? []).map(messageText).join("\n").includes("automatically reported back to your parent session"),
+      "Inline-created direct child envelope must state automatic parent reporting",
+    )
+    const detachedCap = captures.find((c) => c.caseName === "child_worker")
+    const detachedTexts = (detachedCap?.messages ?? []).map(messageText).join("\n")
+    assert(detachedTexts.includes("<session_message_notice>"), "Detached session envelope must carry a session_message_notice")
+    assert(detachedTexts.includes("NOT sent back automatically"), "Detached session envelope must state non-automatic reporting")
+    console.log(
+      "[pass] 3. unguarded create/inline-send -> watch -> send -> wait works for direct children (coveredByNativeReport=true); detached watch returns false",
+    )
+    console.log(
+      "[pass] 4. exact-once delivery: direct child auto-report only in <background-result>, detached result only in <session_watch_notice>",
+    )
 
     // Case 3: Forked /btw aside + RPC registerAside + Readonly Lock + Unlock + Handoff
     const forked = (await api(`/api/session/${rootSession.id}/fork`, "POST", {})).json.data

@@ -851,22 +851,26 @@ describe("opencode-session server plugin", () => {
     const mock = createMockHarness()
     mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root" }))
     mock.sessions.set(
-      "ses_child",
-      makeSessionInfo({ id: "ses_child", parentID: "ses_root", title: "Explore Repo", agent: "explore" }),
+      "ses_direct_child",
+      makeSessionInfo({ id: "ses_direct_child", parentID: "ses_root", title: "Direct Explore", agent: "explore" }),
     )
     mock.sessions.set(
-      "ses_sub",
+      "ses_detached",
+      makeSessionInfo({ id: "ses_detached", title: "Detached Explore", agent: "explore" }),
+    )
+    mock.sessions.set(
+      "ses_grandchild",
       makeSessionInfo({
-        id: "ses_sub",
-        parentID: "ses_root",
-        title: "Oracle",
+        id: "ses_grandchild",
+        parentID: "ses_direct_child",
+        title: "Grandchild Oracle",
         agent: "oracle",
         busy: 1000,
         idle: 2000,
       }),
     )
 
-    mock.contexts.set("ses_child", [
+    mock.contexts.set("ses_detached", [
       {
         type: "assistant",
         id: "msg_child_a",
@@ -877,7 +881,7 @@ describe("opencode-session server plugin", () => {
       },
     ])
 
-    mock.contexts.set("ses_sub", [
+    mock.contexts.set("ses_grandchild", [
       {
         type: "assistant",
         id: "msg_sub_a",
@@ -890,8 +894,13 @@ describe("opencode-session server plugin", () => {
 
     await createSessionServer(mock.ctx, { reader: createMockReader() })
 
-    // One-shot watch on ses_child
-    await mock.invokeTool("watch", { target: "ses_child", delivery: "wake", once: true }, "ses_root")
+    // One-shot watch on a detached session succeeds and reports no native coverage
+    const detachedWatch = (await mock.invokeTool(
+      "watch",
+      { target: "ses_detached", delivery: "wake", once: true },
+      "ses_root",
+    )) as { output: { coveredByNativeReport: boolean } }
+    expect(detachedWatch.output.coveredByNativeReport).toBe(false)
 
     // Check persistence in root metadata
     const rootAfterWatch = mock.sessions.get("ses_root")
@@ -900,7 +909,7 @@ describe("opencode-session server plugin", () => {
 
     // Idle fires watch notification
     await mock.fireHook("experimental.idle", {
-      sessionID: asSessionID("ses_child"),
+      sessionID: asSessionID("ses_detached"),
       background: [],
     })
 
@@ -910,15 +919,15 @@ describe("opencode-session server plugin", () => {
     if (notice?.kind === "synthetic") {
       expect(notice.input.sessionID).toBe("ses_root")
       expect(notice.input.resume).toBe(true)
-      expect(notice.input.description).toBe("Watched session finished · Explore Repo")
+      expect(notice.input.description).toBe("Watched session finished · Detached Explore")
       expect(notice.input.metadata).toEqual({
         source: "o3p.session.watch",
-        childID: "ses_child",
+        childID: "ses_detached",
         agent: "explore",
         state: "completed",
       })
       expect(notice.input.text).toContain(
-        '<session_watch_notice from="ses_child" title="Explore Repo" agent="explore" state="completed">',
+        '<session_watch_notice from="ses_detached" title="Detached Explore" agent="explore" state="completed">',
       )
       expect(notice.input.text).toContain("Found 3 auth handlers in src/auth.ts.")
     }
@@ -930,31 +939,31 @@ describe("opencode-session server plugin", () => {
 
     // Subsequent idle does not fire
     await mock.fireHook("experimental.idle", {
-      sessionID: asSessionID("ses_child"),
+      sessionID: asSessionID("ses_detached"),
       background: [],
     })
     expect(mock.deliveries).toHaveLength(1)
 
-    // Persistent watch on ses_sub (once: false, delivery: park)
-    await mock.invokeTool("watch", { target: "ses_sub", delivery: "park", once: false }, "ses_root")
+    // Persistent watch on grandchild (parentID !== ses_root, once: false, delivery: park)
+    await mock.invokeTool("watch", { target: "ses_grandchild", delivery: "park", once: false }, "ses_root")
 
-    // Human sends a private follow-up prompt while ses_sub is idle -> must suppress watch notice on next idle
+    // Human sends a private follow-up prompt while ses_grandchild is idle -> must suppress watch notice on next idle
     await mock.fireHook("prompt", {
-      sessionID: asSessionID("ses_sub"),
+      sessionID: asSessionID("ses_grandchild"),
       messageID: asMessageID("msg_private_q"),
       prompt: { text: "Give me a smaller lock example", files: [], agents: [], skills: [] },
       delivery: "steer",
     })
 
     await mock.fireHook("experimental.idle", {
-      sessionID: asSessionID("ses_sub"),
+      sessionID: asSessionID("ses_grandchild"),
       background: [],
     })
     expect(mock.deliveries).toHaveLength(1)
 
     // Next normal idle (non-human follow-up) DOES fire persistent watch
     await mock.fireHook("experimental.idle", {
-      sessionID: asSessionID("ses_sub"),
+      sessionID: asSessionID("ses_grandchild"),
       background: [],
     })
     expect(mock.deliveries).toHaveLength(2)
@@ -965,16 +974,191 @@ describe("opencode-session server plugin", () => {
     }
 
     // Unwatch clears persistent watch
-    const unwatchRes = (await mock.invokeTool("unwatch", { target: "ses_sub" }, "ses_root")) as {
+    const unwatchRes = (await mock.invokeTool("unwatch", { target: "ses_grandchild" }, "ses_root")) as {
       output: { removed: number }
     }
     expect(unwatchRes.output.removed).toBe(1)
 
     await mock.fireHook("experimental.idle", {
-      sessionID: asSessionID("ses_sub"),
+      sessionID: asSessionID("ses_grandchild"),
       background: [],
     })
     expect(mock.deliveries).toHaveLength(2)
+  })
+
+  test("watch on a direct child is a covered no-op that purges legacy watches, while detached, grandchild, and automation targets register normally", async () => {
+    const mock = createMockHarness()
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root" }))
+    mock.sessions.set(
+      "ses_child",
+      makeSessionInfo({ id: "ses_child", parentID: "ses_root", title: "Direct Child", agent: "explore" }),
+    )
+    mock.sessions.set("ses_detached", makeSessionInfo({ id: "ses_detached", title: "Detached", agent: "explore" }))
+    mock.sessions.set(
+      "ses_grandchild",
+      makeSessionInfo({ id: "ses_grandchild", parentID: "ses_child", title: "Grandchild", agent: "oracle" }),
+    )
+    mock.sessions.set(
+      "ses_aut_123",
+      makeSessionInfo({ id: "ses_aut_123", parentID: "ses_root", title: "Automation Run", agent: "explore" }),
+    )
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    const rootWatches = (): unknown[] => {
+      const hubMeta = mock.sessions.get("ses_root")?.metadata?.[META_KEY_HUB] as { watches?: unknown[] } | undefined
+      return hubMeta?.watches ?? []
+    }
+
+    // A materialized direct child is covered by OpenCode's native report: no throw, no persisted watch.
+    const covered = (await mock.invokeTool(
+      "watch",
+      { target: "ses_child", delivery: "wake", once: true },
+      "ses_root",
+    )) as {
+      output: { watcherID: string; targetID: string; delivery: string; once: boolean; coveredByNativeReport: boolean }
+    }
+    expect(covered.output).toEqual({
+      watcherID: "ses_root",
+      targetID: "ses_child",
+      delivery: "wake",
+      once: true,
+      coveredByNativeReport: true,
+    })
+    expect(rootWatches()).toHaveLength(0)
+
+    // A legacy watch persisted by an older version is purged by the next covered call.
+    const rootBeforeLegacy = mock.sessions.get("ses_root")
+    if (!rootBeforeLegacy) throw new Error("root session missing")
+    mock.sessions.set("ses_root", {
+      ...rootBeforeLegacy,
+      metadata: {
+        ...(rootBeforeLegacy.metadata ?? {}),
+        [META_KEY_HUB]: {
+          version: 1,
+          asideIDs: [],
+          watches: [{ targetID: "ses_child", delivery: "wake", once: true, createdAt: 900 }],
+        },
+      },
+    })
+    await mock.invokeTool("watch", { target: "ses_child", once: true }, "ses_root")
+    expect(rootWatches()).toHaveLength(0)
+
+    // A staged direct child (`create` defaults to parentID === caller) is covered too.
+    const staged = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Staged Direct Child" },
+      "ses_root",
+    )) as { output: { sessionID: string } }
+    const stagedWatch = (await mock.invokeTool(
+      "watch",
+      { target: staged.output.sessionID, once: true },
+      "ses_root",
+    )) as { output: { coveredByNativeReport: boolean } }
+    expect(stagedWatch.output.coveredByNativeReport).toBe(true)
+    expect(rootWatches()).toHaveLength(0)
+
+    // Detached, grandchild (watched by a non-parent), and automation runs are not natively covered.
+    for (const target of ["ses_detached", "ses_grandchild", "ses_aut_123"]) {
+      const registered = (await mock.invokeTool(
+        "watch",
+        { target, delivery: "park", once: true },
+        "ses_root",
+      )) as { output: { coveredByNativeReport: boolean; targetID: string } }
+      expect(registered.output.coveredByNativeReport).toBe(false)
+      expect(registered.output.targetID).toBe(target)
+    }
+    expect(rootWatches()).toHaveLength(3)
+  })
+
+  test("session.send notices follow native auto-report semantics: parent, different parent, and no parent", async () => {
+    const mock = createMockHarness()
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root" }))
+    mock.sessions.set(
+      "ses_child",
+      makeSessionInfo({ id: "ses_child", parentID: "ses_root", title: "Child", agent: "explore" }),
+    )
+    mock.sessions.set(
+      "ses_grandchild",
+      makeSessionInfo({ id: "ses_grandchild", parentID: "ses_child", title: "Grandchild", agent: "oracle" }),
+    )
+    mock.sessions.set(
+      "ses_sub",
+      makeSessionInfo({ id: "ses_sub", parentID: "ses_root", title: "Sub Aside", agent: "build" }),
+    )
+    mock.sessions.set("ses_detached", makeSessionInfo({ id: "ses_detached", title: "Detached", agent: "explore" }))
+    mock.sessions.set("ses_btw", makeSessionInfo({ id: "ses_btw", title: "BTW Fork", agent: "build" }))
+    mock.sessions.set(
+      "ses_aut_123",
+      makeSessionInfo({ id: "ses_aut_123", parentID: "ses_root", title: "Automation Run", agent: "explore" }),
+    )
+    for (const id of [
+      "ses_root",
+      "ses_child",
+      "ses_grandchild",
+      "ses_sub",
+      "ses_detached",
+      "ses_btw",
+      "ses_aut_123",
+    ]) {
+      mock.contexts.set(id, [{ type: "user", id: `msg_${id}`, time: { created: 1000 }, text: "hi" }])
+    }
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    const lastText = (): string => mock.deliveries.at(-1)?.input.text ?? ""
+
+    // a) Parent -> direct child, wake: final response is reported back automatically.
+    await mock.invokeTool("send", { to: "ses_child", message: "start", delivery: "wake" }, "ses_root")
+    expect(lastText()).toContain("Inter-session message from your parent agent session (ses_root, not direct human input)")
+    expect(lastText()).toContain(
+      "Your final assistant response at the end of this turn is automatically reported back to your parent session (ses_root)",
+    )
+    expect(lastText()).toContain("Do NOT call tools.session.send to return your normal completion result")
+
+    // a) Parent -> direct child, park: parked until the next turn, then reported back.
+    await mock.invokeTool("send", { to: "ses_child", message: "later", delivery: "park" }, "ses_root")
+    expect(lastText()).toContain("This message is parked in your inbox for your next turn")
+    expect(lastText()).toContain("automatically reported back to your parent session (ses_root)")
+
+    // b) Root -> grandchild: reports go to the grandchild's own parent, not to root.
+    await mock.invokeTool("send", { to: "ses_grandchild", message: "audit", delivery: "wake" }, "ses_root")
+    expect(lastText()).toContain("natively reported to your own parent session (ses_child), NOT to ses_root")
+    expect(lastText()).toContain("Do NOT call tools.session.send to ses_child")
+    expect(lastText()).toContain(
+      "call tools.session.send to ses_root via Code Mode ONLY if ses_root genuinely requires a direct reply",
+    )
+
+    // b) Sibling -> /sub aside whose parent is root: same different-parent branch.
+    await mock.invokeTool("send", { to: "ses_sub", message: "hand off", delivery: "park" }, "ses_child")
+    expect(lastText()).toContain("natively reported to your own parent session (ses_root), NOT to ses_child")
+    expect(lastText()).toContain("Do NOT call tools.session.send to ses_root")
+    expect(lastText()).toContain(
+      "call tools.session.send to ses_child via Code Mode ONLY if ses_child genuinely requires a direct reply",
+    )
+
+    const expectNoNativeReport = (): void => {
+      expect(lastText()).toContain(
+        "Normal assistant replies stay in your own session and are NOT sent back automatically.",
+      )
+      expect(lastText()).not.toContain("automatically reported back to your parent session")
+    }
+
+    // c) Detached session (`parentID: null`).
+    await mock.invokeTool("send", { to: "ses_detached", message: "detached task", delivery: "wake" }, "ses_root")
+    expectNoNativeReport()
+
+    // c) /btw fork (`parentID: null`).
+    await mock.invokeTool("send", { to: "ses_btw", message: "btw task", delivery: "wake" }, "ses_root")
+    expectNoNativeReport()
+
+    // c) Reverse child -> root: the root has no parent to report to.
+    await mock.invokeTool("send", { to: "root", message: "report up", delivery: "park" }, "ses_child")
+    expectNoNativeReport()
+
+    // c) Automation child: `parentID === sender`, yet `ses_aut_*` runs never auto-report.
+    await mock.invokeTool("send", { to: "ses_aut_123", message: "automation task", delivery: "wake" }, "ses_root")
+    expectNoNativeReport()
   })
 
   test("RPC methods: registerAside, setReadonly, setHidden, listHub tree+aliases, and handoff", async () => {
@@ -1239,7 +1423,10 @@ describe("opencode-session server plugin", () => {
           [META_KEY_HUB]: {
             version: 1,
             asideIDs: ["ses_btw"],
-            watches: [{ targetID: "ses_worker", delivery: "wake", once: true, createdAt: 1000 }],
+            watches: [
+              { targetID: "ses_worker", delivery: "wake", once: true, createdAt: 1000 },
+              { targetID: "ses_detached_worker", delivery: "wake", once: true, createdAt: 1010 },
+            ],
           },
         },
       }),
@@ -1267,6 +1454,10 @@ describe("opencode-session server plugin", () => {
       "ses_worker",
       makeSessionInfo({ id: "ses_worker", parentID: "ses_root", title: "Worker", agent: "general" }),
     )
+    mock.sessions.set(
+      "ses_detached_worker",
+      makeSessionInfo({ id: "ses_detached_worker", title: "Detached Worker", agent: "general" }),
+    )
     mock.contexts.set("ses_worker", [
       {
         type: "assistant",
@@ -1277,20 +1468,48 @@ describe("opencode-session server plugin", () => {
         content: [{ type: "text", text: "Hydrated worker finished." }],
       },
     ])
+    mock.contexts.set("ses_detached_worker", [
+      {
+        type: "assistant",
+        id: "msg_dw1",
+        time: { created: 1210, completed: 1260 },
+        agent: "general",
+        model: { providerID: "openai", id: "gpt-5" },
+        content: [{ type: "text", text: "Hydrated detached worker finished." }],
+      },
+    ])
     mock.contexts.set("ses_btw", [{ type: "user", id: "m_btw", time: { created: 1150 }, text: "hi" }])
     mock.contexts.set("ses_root", [{ type: "user", id: "m_root", time: { created: 1050 }, text: "hi" }])
 
     await createSessionServer(mock.ctx, { reader: createMockReader() })
 
+    const hydratedWatches = (): unknown[] => {
+      const hubMeta = mock.sessions.get("ses_root")?.metadata?.[META_KEY_HUB] as { watches?: unknown[] } | undefined
+      return hubMeta?.watches ?? []
+    }
+
+    // A hydrated legacy watch on a direct child is suppressed (OpenCode already reports
+    // natively) and purged from metadata, so the root never receives duplicate reports.
     await mock.fireHook("experimental.idle", {
       sessionID: asSessionID("ses_worker"),
+      background: [],
+    })
+    expect(mock.deliveries).toHaveLength(0)
+    expect(hydratedWatches()).toEqual([
+      expect.objectContaining({ targetID: "ses_detached_worker", delivery: "wake", once: true }),
+    ])
+
+    // The non-child watch still fires after startup hydration.
+    await mock.fireHook("experimental.idle", {
+      sessionID: asSessionID("ses_detached_worker"),
       background: [],
     })
     expect(mock.deliveries).toHaveLength(1)
     if (mock.deliveries[0]?.kind === "synthetic") {
       expect(mock.deliveries[0].input.sessionID).toBe("ses_root")
-      expect(mock.deliveries[0].input.text).toContain("Hydrated worker finished.")
+      expect(mock.deliveries[0].input.text).toContain("Hydrated detached worker finished.")
     }
+    expect(hydratedWatches()).toHaveLength(0)
 
     // 2. Alias resolution: send from root to "btw-1", and from btw to "root"
     const toBtw = (await mock.invokeTool(
@@ -1319,27 +1538,43 @@ describe("opencode-session server plugin", () => {
     mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root", agent: "meidocho" }))
     await createSessionServer(mock.ctx, { reader: createMockReader() })
 
-    // 1. Staged create: returns valid ses_... ID, but mock.sessions does NOT contain it yet!
+    // 1. A staged direct child (default parentID) is already covered by the native report:
+    // watch is a safe no-op returning coveredByNativeReport instead of a throw, so
+    // habitual unguarded create -> watch -> send scripts keep working.
+    const stagedDirect = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Direct Staged" },
+      "ses_root",
+    )) as { output: { sessionID: string } }
+    const stagedDirectWatch = (await mock.invokeTool(
+      "watch",
+      { target: stagedDirect.output.sessionID, once: true },
+      "ses_root",
+    )) as { output: { coveredByNativeReport: boolean } }
+    expect(stagedDirectWatch.output.coveredByNativeReport).toBe(true)
+
     const staged = (await mock.invokeTool(
       "create",
-      { agent: "explore", title: "Lazy Explore", readonly: true },
+      { agent: "explore", title: "Lazy Explore", parentID: null, readonly: true },
       "ses_root",
-    )) as { output: { sessionID: string; staged: boolean; readonly: boolean } }
+    )) as { output: { sessionID: string; staged: boolean; readonly: boolean; parentID: string | null } }
 
     expect(staged.output.sessionID.startsWith("ses_")).toBe(true)
     expect(staged.output.staged).toBe(true)
     expect(staged.output.readonly).toBe(true)
+    expect(staged.output.parentID).toBeNull()
     expect(mock.sessions.has(staged.output.sessionID)).toBe(false)
 
-    // Watch can already subscribe to the staged ID before it is materialized
-    await mock.invokeTool(
+    // Watch can already subscribe to the detached staged ID before it is materialized
+    const detachedStagedWatch = (await mock.invokeTool(
       "watch",
       { target: staged.output.sessionID, once: true, delivery: "park" },
       "ses_root",
-    )
+    )) as { output: { coveredByNativeReport: boolean } }
+    expect(detachedStagedWatch.output.coveredByNativeReport).toBe(false)
     expect(mock.sessions.has(staged.output.sessionID)).toBe(false)
 
-    // First send materializes the session with the exact staged ID, sets readonly, and prompts it
+    // First send materializes the detached session with the exact staged ID, sets readonly, and prompts it with non-auto-report notice
     const sent = (await mock.invokeTool(
       "send",
       { to: staged.output.sessionID, message: "Start lazy task", delivery: "wake" },
@@ -1353,8 +1588,9 @@ describe("opencode-session server plugin", () => {
     expect(
       (mock.sessions.get(staged.output.sessionID)?.metadata?.[META_KEY_SESSION] as { readonly: boolean })?.readonly,
     ).toBe(true)
+    expect(mock.deliveries.at(-1)?.input.text).toContain("Normal assistant replies stay in your own session and are NOT sent back automatically.")
 
-    // 2. One-step inline send({ create: { ... }, message }) without calling create first
+    // 2. One-step inline send({ create: { ... }, message }) spawns a direct child whose notice tells it NOT to call session.send for its final result
     const inlineSent = (await mock.invokeTool(
       "send",
       { create: { agent: "oracle" }, message: "Review auth design", delivery: "wake" },
@@ -1365,5 +1601,8 @@ describe("opencode-session server plugin", () => {
     expect(inlineSent.output.method).toBe("prompt")
     expect(mock.sessions.get(inlineSent.output.toSessionID)?.agent).toBe("oracle")
     expect(mock.sessions.get(inlineSent.output.toSessionID)?.title).toBe("Review auth design")
+    expect(mock.sessions.get(inlineSent.output.toSessionID)?.parentID).toBe("ses_root")
+    expect(mock.deliveries.at(-1)?.input.text).toContain("automatically reported back to your parent session (ses_root)")
+    expect(mock.deliveries.at(-1)?.input.text).toContain("Do NOT call tools.session.send to return your normal completion result")
   })
 })

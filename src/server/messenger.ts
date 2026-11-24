@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import type { DeliveryMode, PluginConfig, SqliteSessionReader } from "../contract.ts"
-import { escapeXmlAttr, parseSessionMeta, type SessionHub } from "./hub.ts"
+import { escapeXmlAttr, parseSessionMeta, resolveNativeAutoReportParentID, type SessionHub } from "./hub.ts"
 
 export interface SessionMessengerHost {
   readonly session: Plugin.Context["session"]
@@ -54,6 +54,33 @@ export class HandoffNoReplyError extends Error {
 export interface SessionMessenger {
   deliverSessionMessage(input: DeliverSessionMessageInput): Promise<DeliverSessionMessageResult>
   handoff(input: HandoffInput): Promise<HandoffResult>
+}
+
+/**
+ * Tells the recipient where its final answer actually goes. Three distinct
+ * cases exist because OpenCode's native report always targets `parentID`:
+ * the sender is that parent, the sender is someone else, or no native report
+ * happens at all (detached, `/btw` fork, peer, automation run).
+ */
+function buildSessionMessageNotice(input: {
+  readonly fromSessionID: string
+  readonly effectiveDelivery: DeliveryMode
+  readonly nativeReportParentID: string | null
+}): string {
+  const { fromSessionID, effectiveDelivery, nativeReportParentID } = input
+
+  if (nativeReportParentID === fromSessionID) {
+    if (effectiveDelivery === "park") {
+      return `Inter-session message from your parent agent session (${fromSessionID}, not direct human input). This message is parked in your inbox for your next turn; once that turn runs and finishes, your final assistant response is automatically reported back to your parent session (${fromSessionID}). Do NOT call tools.session.send to return your normal completion result or polite acknowledgements; call tools.session.send ONLY to message a different session or send an explicit intermediate update.`
+    }
+    return `Inter-session message from your parent agent session (${fromSessionID}, not direct human input). Your final assistant response at the end of this turn is automatically reported back to your parent session (${fromSessionID}). Do NOT call tools.session.send to return your normal completion result or polite acknowledgements; call tools.session.send ONLY to message a different session or send an explicit intermediate update.`
+  }
+
+  if (nativeReportParentID !== null) {
+    return `Inter-session message from another agent session (${fromSessionID}, not direct human input). Note: at the end of a turn, your final assistant response is natively reported to your own parent session (${nativeReportParentID}), NOT to ${fromSessionID}. Do NOT call tools.session.send to ${nativeReportParentID} (it already receives your turn report automatically); call tools.session.send to ${fromSessionID} via Code Mode ONLY if ${fromSessionID} genuinely requires a direct reply, and never send polite acknowledgements.`
+  }
+
+  return `Inter-session message from another agent session (not direct human input). Normal assistant replies stay in your own session and are NOT sent back automatically. Call tools.session.send via Code Mode ONLY if a reply or follow-up delivery is genuinely required; never send polite acknowledgements.`
 }
 
 export function createSessionMessenger(host: SessionMessengerHost): SessionMessenger {
@@ -119,6 +146,7 @@ export function createSessionMessenger(host: SessionMessengerHost): SessionMesse
     const senderTitle = sender?.title ?? senderMeta?.label ?? input.fromSessionID
     const senderAgent = sender?.agent ?? "unknown"
     const relation = input.relation ?? (await inferRelation(input.fromSessionID, input.toSessionID, sender, target))
+    const nativeReportParentID = resolveNativeAutoReportParentID(input.toSessionID, target?.parentID)
 
     const senderHop = host.hub.getWakeHop(input.fromSessionID)
     let nextHop = senderHop
@@ -138,12 +166,18 @@ export function createSessionMessenger(host: SessionMessengerHost): SessionMesse
       }
     }
 
+    const notice = buildSessionMessageNotice({
+      fromSessionID: input.fromSessionID,
+      effectiveDelivery,
+      nativeReportParentID,
+    })
+
     const envelope = [
       `<session_message from="${escapeXmlAttr(input.fromSessionID)}" title="${escapeXmlAttr(senderTitle)}" agent="${escapeXmlAttr(senderAgent)}" relation="${escapeXmlAttr(relation)}" delivery="${effectiveDelivery}" hop="${nextHop}/${host.config.maxWakeHops}">`,
       input.message,
       `</session_message>`,
       `<session_message_notice>`,
-      `Inter-session message from another agent session (not direct human input). Normal assistant replies stay in your own session and are NOT sent back automatically. Call tools.session.send via Code Mode ONLY if a reply or follow-up delivery is genuinely required; never send polite acknowledgements.`,
+      notice,
       `</session_message_notice>`,
     ].join("\n")
 
