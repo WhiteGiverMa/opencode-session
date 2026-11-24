@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test"
+import { RGBA } from "@opentui/core"
 import type { HubItem } from "../src/contract.ts"
 import { panelKeybindingCommands } from "../src/tui/commands.ts"
 import {
@@ -36,7 +37,16 @@ import {
   type SessionMessage,
   type SubagentChoice,
 } from "../src/tui/state.ts"
-import { normalizeSpinnerIndex, SPINNER_FRAMES, spinnerFrameAt } from "../src/tui/spinner.ts"
+import {
+  deriveKnightRiderTrail,
+  KNIGHT_RIDER_TOTAL_FRAMES,
+  KNIGHT_RIDER_WIDTH,
+  knightRiderCellsAt,
+  normalizeKnightRiderIndex,
+  normalizeSpinnerIndex,
+  SPINNER_FRAMES,
+  spinnerFrameAt,
+} from "../src/tui/spinner.ts"
 
 const agents: readonly SubagentChoice[] = [
   { id: "build", mode: "primary" },
@@ -329,6 +339,44 @@ describe("braille spinner", () => {
     expect(normalizeSpinnerIndex(9)).toBe(9)
     expect(normalizeSpinnerIndex(10)).toBe(0)
     expect(normalizeSpinnerIndex(-1)).toBe(9)
+  })
+
+  it("replicates OpenCode's Knight Rider block scanner frames and trail alpha", () => {
+    const accent = RGBA.fromHex("#e06c75")
+    const trail = deriveKnightRiderTrail(accent)
+    expect(trail).toHaveLength(6)
+    expect(trail[0]?.a).toBe(1)
+    expect(trail[1]?.a).toBeCloseTo(0.9, 2)
+    expect(trail[5]?.a).toBeLessThan(trail[2]!.a)
+
+    expect(KNIGHT_RIDER_TOTAL_FRAMES).toBe(54)
+    expect(normalizeKnightRiderIndex(-1)).toBe(53)
+    expect(normalizeKnightRiderIndex(54)).toBe(0)
+
+    // Frame 0: leading block at index 0, remaining cells inactive dots
+    const f0 = knightRiderCellsAt(0, accent, trail)
+    expect(f0).toHaveLength(KNIGHT_RIDER_WIDTH)
+    expect(f0.map((c) => c.char).join("")).toBe("■⬝⬝⬝⬝⬝⬝⬝")
+    expect(f0[0]?.fg).toBe(trail[0])
+
+    // Frame 5: 6 active trailing blocks from 0..5, lead at index 5
+    const f5 = knightRiderCellsAt(5, accent, trail)
+    expect(f5.map((c) => c.char).join("")).toBe("■■■■■■⬝⬝")
+    expect(f5[5]?.fg).toBe(trail[0])
+    expect(f5[4]?.fg).toBe(trail[1])
+    expect(f5[0]?.fg).toBe(trail[5])
+
+    // Backward sweep (frame 17 = first backward step, active at index 6 with trail to the right)
+    const f17 = knightRiderCellsAt(17, accent, trail)
+    expect(f17.map((c) => c.char).join("")).toBe("⬝⬝⬝⬝⬝⬝■■")
+    expect(f17[6]?.fg).toBe(trail[0])
+    expect(f17[7]?.fg).toBe(trail[1])
+
+    // Deep into start hold (frame 40): all trail faded out, all inactive dots with dimmed alpha
+    const f40 = knightRiderCellsAt(40, accent, trail)
+    expect(f40.map((c) => c.char).join("")).toBe("⬝⬝⬝⬝⬝⬝⬝⬝")
+    expect(f40[0]?.fg.a).toBeLessThan(0.6)
+    expect(f40[0]?.fg.a).toBeGreaterThanOrEqual(0.18 - 1e-6)
   })
 })
 

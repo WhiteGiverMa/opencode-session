@@ -18,8 +18,9 @@ import {
   type TextareaRenderable,
 } from "@opentui/core"
 import { Portal, useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show, type JSX } from "solid-js"
 import stringWidth from "string-width"
+import { deriveKnightRiderTrail, knightRiderCellsAt, useKnightRiderFrame } from "./spinner.ts"
 
 export const EmptyBorder = {
   topLeft: "",
@@ -52,6 +53,7 @@ export interface HostCliScrollConfig {
   readonly speed: number
   readonly scrollbar: boolean
   readonly newDesigns: boolean
+  readonly animations: boolean
 }
 
 class CustomSpeedScroll implements ScrollAcceleration {
@@ -114,9 +116,11 @@ export function readHostCliScrollConfig(): HostCliScrollConfig {
   let speed = 3
   let scrollbar = false
   let newDesigns = false
+  let animations = true
 
   const applyFrom = (record: Record<string, unknown> | null) => {
     if (!record) return
+    if (typeof record.animations === "boolean") animations = record.animations
     const scroll = record.scroll
     if (typeof scroll === "object" && scroll !== null && !Array.isArray(scroll)) {
       const s = scroll as Record<string, unknown>
@@ -154,7 +158,7 @@ export function readHostCliScrollConfig(): HostCliScrollConfig {
     applyFrom(parseRecord(inline))
   }
 
-  return { acceleration, speed, scrollbar, newDesigns }
+  return { acceleration, speed, scrollbar, newDesigns, animations }
 }
 
 export function createHostScrollAcceleration(config = readHostCliScrollConfig()): ScrollAcceleration {
@@ -532,6 +536,39 @@ export function PopupContextMenu(props: {
 }
 
 // ---------------------------------------------------------------------------
+// KnightRiderBar: Native OpenCode running scanner bar beneath the prompt card
+// ---------------------------------------------------------------------------
+
+export function KnightRiderBar(props: {
+  readonly color: RGBA
+  readonly active?: boolean
+  readonly animations?: boolean
+  readonly mutedColor: RGBA
+}) {
+  const animated = () => (props.active ?? true) && (props.animations ?? true)
+  const frame = useKnightRiderFrame(animated)
+  const trail = createMemo(() => deriveKnightRiderTrail(props.color))
+  const cells = createMemo(() => knightRiderCellsAt(frame(), props.color, trail()))
+
+  return (
+    <Show
+      when={props.animations ?? true}
+      fallback={
+        <text fg={props.mutedColor} wrapMode="none" selectable={false}>
+          [⋯]
+        </text>
+      }
+    >
+      <text wrapMode="none" selectable={false}>
+        <Index each={cells()}>
+          {(cell) => <span style={{ fg: cell().fg }}>{cell().char}</span>}
+        </Index>
+      </text>
+    </Show>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // GraphicalPromptCard: Clean OpenCode-native <Prompt> card (zero redundant hints)
 // ---------------------------------------------------------------------------
 
@@ -548,6 +585,8 @@ export interface GraphicalPromptCardProps {
   readonly variantLabel?: string
   readonly statusLabel?: string
   readonly running?: boolean
+  readonly animations?: boolean
+  readonly reserveFooter?: boolean
   readonly minHeight?: number
   readonly maxHeight?: number
   readonly actions?: JSX.Element
@@ -815,6 +854,21 @@ export function GraphicalPromptCard(props: GraphicalPromptCardProps) {
           }
         />
       </box>
+
+      <Show when={props.running || props.reserveFooter}>
+        <box width="100%" height={1} flexShrink={0} flexDirection="row" alignItems="center">
+          <Show when={props.running}>
+            <box marginLeft={1} flexShrink={0}>
+              <KnightRiderBar
+                color={props.agentAccent}
+                active={Boolean(props.running)}
+                animations={props.animations}
+                mutedColor={theme.text.muted}
+              />
+            </box>
+          </Show>
+        </box>
+      </Show>
     </box>
   )
 }

@@ -4,6 +4,7 @@ import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-j
 import type { Store } from "solid-js/store"
 import { PANEL_NAME } from "../contract.ts"
 import { sendSessionPrompt } from "./commands.ts"
+import { useSpinnerFrame } from "./spinner.ts"
 import {
   errorMessage,
   readDraft,
@@ -55,6 +56,8 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
   const [barHovered, setBarHovered] = createSignal(false)
   const [editorFocused, setEditorFocused] = createSignal(false)
   let textarea: TextareaRenderable | undefined
+  const isOpen = createMemo(() => expanded() || hasDraft())
+  const collapsedSpinner = useSpinnerFrame(() => active() && running() && !isOpen() && cliConfig.animations)
 
   onCleanup(() => {
     if (barHovered()) setPointer(context, "default")
@@ -131,7 +134,6 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
   const agentID = createMemo(() => current()?.agent ?? "subagent")
   const accent = createMemo(() => resolveHostAgentAccent(context, agentID(), cliConfig.newDesigns))
   const modelMeta = createMemo(() => resolveModelDisplay(context, current()?.model))
-  const isOpen = createMemo(() => expanded() || hasDraft())
 
   return (
     <Show when={active()}>
@@ -176,6 +178,11 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
                 expandAndFocus()
               }}
             >
+              <Show when={running()}>
+                <text fg={accent()} wrapMode="none" flexShrink={0} selectable={false}>
+                  {cliConfig.animations ? collapsedSpinner() : "[⋯]"}
+                </text>
+              </Show>
               <text fg={accent()} wrapMode="none" flexShrink={0} selectable={false}>
                 {titlecaseAgent(agentID())}
               </text>
@@ -187,7 +194,7 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
                 minWidth={0}
                 selectable={false}
               >
-                {running() ? "· 点击展开并插队纠偏…" : "· 点击展开向子会话追问…"}
+                {running() ? "· 点击展开并发送消息…" : "· 点击展开向子会话追问…"}
               </text>
             </box>
 
@@ -211,7 +218,7 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
           </box>
         }
       >
-        <box flexDirection="column" flexShrink={0} marginBottom={1}>
+        <box flexDirection="column" flexShrink={0}>
           <GraphicalPromptCard
             context={context}
             syntaxStyle={syntaxStyle()}
@@ -223,8 +230,9 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
             modelLabel={modelMeta().modelName}
             providerLabel={modelMeta().providerName}
             variantLabel={modelMeta().variant}
-            statusLabel={running() ? "运行中" : undefined}
             running={running()}
+            animations={cliConfig.animations}
+            reserveFooter
             minHeight={1}
             maxHeight={5}
             inputRef={(area) => {
@@ -262,7 +270,7 @@ export function SubagentUnseal(props: SubagentUnsealProps) {
                 </Show>
                 <GuiButton
                   context={context}
-                  label={running() ? "纠偏" : "发送"}
+                  label="发送"
                   variant="primary"
                   onClick={(shift) => void submit(shift)}
                 />

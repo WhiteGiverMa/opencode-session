@@ -1276,7 +1276,7 @@ export function SessionPanel(props: SessionPanelProps) {
       height="100%"
       minWidth={0}
       minHeight={0}
-      backgroundColor={theme.background.raised.base}
+      backgroundColor={theme.background.base}
     >
       {/* Layer 1: Adaptive Tab Strip matching OpenCode v2 SessionTabs + Right-Click Context Menu */}
       <box
@@ -1714,8 +1714,9 @@ export function SessionPanel(props: SessionPanelProps) {
             modelLabel={currentModelDisplay().modelName}
             providerLabel={currentModelDisplay().providerName}
             variantLabel={currentModelDisplay().variant}
-            statusLabel={running() ? "运行中" : undefined}
             running={running()}
+            animations={scrollConfig.animations}
+            reserveFooter
             onActivateHost={props.input.focus}
             inputRef={(area) => {
               composer = area
@@ -1783,7 +1784,7 @@ export function SessionPanel(props: SessionPanelProps) {
                 </Show>
                 <GuiButton
                   context={context}
-                  label={running() ? "纠偏" : creation() ? "创建" : "发送"}
+                  label={creation() ? "创建" : "发送"}
                   variant="primary"
                   onActivateHost={props.input.focus}
                   onClick={(shift) => void submitComposer(shift)}
