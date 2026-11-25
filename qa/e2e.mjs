@@ -31,6 +31,7 @@ async function waitFor(label, check, timeoutMs = 30_000, intervalMs = 250) {
 
 const captures = []
 const plans = new Map()
+const hangingGates = new Map()
 
 const mock = http.createServer(async (req, res) => {
   try {
@@ -69,6 +70,35 @@ const mock = http.createServer(async (req, res) => {
       return respond(res, body, { text: `DEFAULT_REPLY_FOR_${caseName ?? "UNKNOWN"}` })
     }
     const resolved = typeof step === "function" ? step(capture) : step
+    if (resolved?.hang) {
+      let settled = false
+      const gate = {
+        aborted: false,
+        release: () => {
+          if (settled) return
+          settled = true
+          res.end()
+        },
+      }
+      hangingGates.set(resolved.hang, gate)
+      req.on("close", () => {
+        if (!settled) {
+          gate.aborted = true
+          settled = true
+        }
+      })
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.write(
+        `data: ${JSON.stringify({
+          id: "qa-hang-chunk",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: body.model,
+          choices: [{ index: 0, delta: { role: "assistant", content: "working..." }, finish_reason: null }],
+        })}\n\n`,
+      )
+      return
+    }
     return respond(res, body, resolved)
   } catch (err) {
     res.writeHead(500, { "content-type": "text/plain" })
@@ -335,6 +365,7 @@ async function main() {
       "tools.session.read",
       "tools.session.create",
       "tools.session.watch",
+      "tools.session.interrupt",
     ]) {
       assert(mainCap.system.includes(pinnedName), `Code Mode catalog should inline pinned signature ${pinnedName}`)
     }
@@ -465,6 +496,67 @@ async function main() {
       "park handoff must sit in idle rootSession's inbox waiting for next user turn",
     )
     console.log("[pass] 8. handoff(delivery='park') queues into idle root inbox with 0 extra model turns")
+
+    // Case 6: tools.session.interrupt stops a live streaming subagent child via alias & delivers cancelled report!
+    const interruptRoot = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Interrupt Main" })).json.data
+    plans.set("hanging_subagent", [{ hang: "subagent_1" }])
+    plans.set("interrupt_driver", [
+      {
+        calls: [
+          {
+            name: "subagent",
+            args: {
+              agent: "explore",
+              description: "Long running explore",
+              prompt: "QA_CASE=hanging_subagent Investigate forever",
+            },
+          },
+        ],
+      },
+      { text: "SPAWNED_SUBAGENT_ACK" },
+      {
+        calls: [
+          {
+            name: "execute",
+            args: {
+              code: `
+                const tree = await tools.session.peers({});
+                const child = tree.peers.find((p) => p.relation === "subagent");
+                const out = await tools.session.interrupt({ target: child.alias });
+                await tools.session.wait({ sessionID: child.sessionID });
+                return { alias: child.alias, statusBefore: child.status, out };
+              `,
+            },
+          },
+        ],
+      },
+      { text: "INTERRUPT_DRIVER_DONE" },
+    ])
+
+    await api(`/api/session/${interruptRoot.id}/prompt`, "POST", { text: "QA_CASE=interrupt_driver Launch child" })
+    await waitFor("hanging_subagent stream started", async () => hangingGates.has("subagent_1"))
+    await api(`/api/experimental/session/${interruptRoot.id}/wait`, "POST")
+
+    await api(`/api/session/${interruptRoot.id}/prompt`, "POST", { text: "QA_CASE=interrupt_driver Now cancel it" })
+    await api(`/api/experimental/session/${interruptRoot.id}/wait`, "POST")
+
+    const interruptCaps = captures.filter((c) => c.caseName === "interrupt_driver")
+    const finalInterruptCap = interruptCaps.at(-1)
+    const finalInterruptTexts = (finalInterruptCap?.messages ?? []).map(messageText).join("\n")
+    assert(
+      finalInterruptTexts.includes('"interrupted":true') || finalInterruptTexts.includes('"interrupted": true'),
+      `tools.session.interrupt should report interrupted=true, got: ${finalInterruptTexts}`,
+    )
+    const rootInboxOrHistory = [
+      finalInterruptTexts,
+      JSON.stringify((await api(`/api/session/${interruptRoot.id}/inbox`)).json.data),
+      JSON.stringify((await api(`/api/session/${interruptRoot.id}/context`)).json.data),
+    ].join("\n")
+    assert(
+      rootInboxOrHistory.includes('state="cancelled"') || rootInboxOrHistory.includes("Subagent cancelled"),
+      "interrupted subagent must settle as cancelled without hanging",
+    )
+    console.log("[pass] 9. tools.session.interrupt aborts a live streaming subagent by alias & settles state=\"cancelled\"")
 
     console.log("\nALL E2E SERVER & CODEMODE CHECKS PASSED!")
   } finally {
