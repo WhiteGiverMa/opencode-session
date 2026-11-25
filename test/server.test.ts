@@ -66,6 +66,7 @@ interface MockHarness {
   readonly registeredTools: Map<string, ToolInfo & { id: string }>
   readonly removedTools: string[]
   readonly waitCalls: string[]
+  readonly interruptCalls: Array<{ sessionID: string; resume?: boolean }>
   readonly rpcHandlers: () => RpcHandlers<typeof SessionRpc>
   readonly fireHook: <K extends keyof SessionHooks>(name: K, payload: SessionHooks[K]) => Promise<void>
   readonly invokeTool: (name: string, input: Record<string, unknown>, sessionID: string) => Promise<unknown>
@@ -132,6 +133,7 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
   const registeredTools = new Map<string, ToolInfo & { id: string }>()
   const removedTools: string[] = []
   const waitCalls: string[] = []
+  const interruptCalls: Array<{ sessionID: string; resume?: boolean }> = []
   const hookListeners = new Map<string, Array<(input: unknown) => Promise<void> | void>>()
   let registeredRpcHandlers: RpcHandlers<typeof SessionRpc> | undefined
   let seq = 0
@@ -275,7 +277,24 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
         delivery: input.delivery ?? "queue",
       }
     },
-    interrupt: async () => ({ interrupted: false }),
+    interrupt: async (input) => {
+      interruptCalls.push({
+        sessionID: input.sessionID,
+        ...(input.resume !== undefined ? { resume: input.resume } : {}),
+      })
+      const existing = sessions.get(input.sessionID)
+      if (!existing) throw new Error(`Session not found: ${input.sessionID}`)
+      const running = existing.time.busy !== undefined && (existing.time.idle === undefined || existing.time.idle < existing.time.busy)
+      if (!running) return { interrupted: false }
+      sessions.set(input.sessionID, {
+        ...existing,
+        time: {
+          ...existing.time,
+          idle: (existing.time.busy ?? 0) + 1,
+        },
+      })
+      return { interrupted: true }
+    },
     update: async (input: SessionUpdateInput) => {
       const existing = sessions.get(input.sessionID)
       if (!existing) throw new Error(`Session not found: ${input.sessionID}`)
@@ -423,6 +442,7 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
     registeredTools,
     removedTools,
     waitCalls,
+    interruptCalls,
     rpcHandlers: () => {
       if (!registeredRpcHandlers) throw new Error("RPC handlers not registered")
       return registeredRpcHandlers
@@ -1358,7 +1378,7 @@ describe("opencode-session server plugin", () => {
     expect(mock.listInputs.length).toBeGreaterThan(scans)
   })
 
-  test("registers all 10 Code Mode tools with pinned core primitives and honors replaceNativeSubagentTool", async () => {
+  test("registers all 11 Code Mode tools with pinned core primitives and honors replaceNativeSubagentTool", async () => {
     const mock = createMockHarness({ replaceNativeSubagentTool: true })
     mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Main" }))
 
@@ -1368,7 +1388,7 @@ describe("opencode-session server plugin", () => {
     expect(mock.removedTools).toContain("subagent")
     expect(mock.registeredTools.has("subagent")).toBe(false)
 
-    const pinnedNames = ["peers", "send", "read", "create", "watch"]
+    const pinnedNames = ["peers", "send", "read", "create", "watch", "interrupt"]
     const standardNames = ["list", "info", "search", "unwatch", "wait"]
 
     for (const name of pinnedNames) {
@@ -1604,5 +1624,296 @@ describe("opencode-session server plugin", () => {
     expect(mock.sessions.get(inlineSent.output.toSessionID)?.parentID).toBe("ses_root")
     expect(mock.deliveries.at(-1)?.input.text).toContain("automatically reported back to your parent session (ses_root)")
     expect(mock.deliveries.at(-1)?.input.text).toContain("Do NOT call tools.session.send to return your normal completion result")
+  })
+
+  test("tools.session.interrupt cascades descendants, honors alias/resume/cascade:false, discards staged IDs, and guards self/ancestors", async () => {
+    const mock = createMockHarness()
+    mock.sessions.set(
+      "ses_root",
+      makeSessionInfo({
+        id: "ses_root",
+        title: "Root",
+        busy: 1000,
+        metadata: {
+          [META_KEY_HUB]: {
+            version: 1,
+            asideIDs: ["ses_btw"],
+            watches: [],
+          },
+        },
+      }),
+    )
+    mock.sessions.set(
+      "ses_btw",
+      makeSessionInfo({
+        id: "ses_btw",
+        title: "Forked Aside",
+        archived: 1100,
+        busy: 1200,
+        metadata: {
+          [META_KEY_SESSION]: {
+            version: 1,
+            rootSessionID: "ses_root",
+            kind: "btw",
+            readonly: true,
+            hidden: false,
+            label: "Forked Aside",
+            createdAt: 1100,
+          },
+        },
+      }),
+    )
+    mock.sessions.set(
+      "ses_child",
+      makeSessionInfo({
+        id: "ses_child",
+        parentID: "ses_root",
+        title: "Explore Child",
+        agent: "explore",
+        created: 1300,
+        busy: 1400,
+      }),
+    )
+    mock.sessions.set(
+      "ses_grandchild_busy",
+      makeSessionInfo({
+        id: "ses_grandchild_busy",
+        parentID: "ses_child",
+        title: "Grandchild Busy",
+        agent: "general",
+        created: 1350,
+        busy: 1500,
+      }),
+    )
+    mock.sessions.set(
+      "ses_grandchild_idle",
+      makeSessionInfo({
+        id: "ses_grandchild_idle",
+        parentID: "ses_child",
+        title: "Grandchild Idle",
+        agent: "oracle",
+        created: 1360,
+        busy: 1400,
+        idle: 1450,
+      }),
+    )
+    mock.sessions.set(
+      "ses_child_only",
+      makeSessionInfo({
+        id: "ses_child_only",
+        parentID: "ses_root",
+        title: "No Cascade Child",
+        agent: "general",
+        created: 1600,
+        busy: 1650,
+      }),
+    )
+    mock.sessions.set(
+      "ses_child_only_sub",
+      makeSessionInfo({
+        id: "ses_child_only_sub",
+        parentID: "ses_child_only",
+        title: "Keep Running Grandchild",
+        agent: "explore",
+        created: 1610,
+        busy: 1660,
+      }),
+    )
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    // 1. Self & ancestor guards (direct self, parent chain, and forked /btw -> root)
+    const expectRejected = async (target: string, callerID: string) => {
+      let caught: unknown
+      try {
+        await mock.invokeTool("interrupt", { target }, callerID)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain("cannot interrupt the calling session itself or any of its ancestors")
+    }
+    await expectRejected("self", "ses_root")
+    await expectRejected("ses_root", "ses_child")
+    await expectRejected("root", "ses_grandchild_busy")
+    await expectRejected("root", "ses_btw")
+    expect(mock.interruptCalls).toHaveLength(0)
+
+    // 2. Alias resolution + default cascade stops running target and running descendants
+    const cascadeRes = (await mock.invokeTool(
+      "interrupt",
+      { target: "explore-1", resume: true },
+      "ses_root",
+    )) as {
+      output: {
+        targetID: string
+        interrupted: boolean
+        interruptedSessionIDs: string[]
+        stagedDiscarded: boolean
+      }
+    }
+    expect(cascadeRes.output).toEqual({
+      targetID: "ses_child",
+      interrupted: true,
+      interruptedSessionIDs: ["ses_child", "ses_grandchild_busy"],
+      stagedDiscarded: false,
+    })
+    expect(mock.interruptCalls[0]).toEqual({ sessionID: "ses_child", resume: true })
+    expect(mock.interruptCalls.slice(1)).toEqual(
+      expect.arrayContaining([
+        { sessionID: "ses_grandchild_busy" },
+        { sessionID: "ses_grandchild_idle" },
+      ]),
+    )
+
+    // Calling again when subtree is already idle returns interrupted: false cleanly
+    const repeatIdle = (await mock.invokeTool("interrupt", { target: "ses_child" }, "ses_root")) as {
+      output: { interrupted: boolean; interruptedSessionIDs: string[] }
+    }
+    expect(repeatIdle.output.interrupted).toBe(false)
+    expect(repeatIdle.output.interruptedSessionIDs).toEqual([])
+
+    // 3. cascade: false stops only the target session and leaves descendants untouched
+    mock.interruptCalls.length = 0
+    const nonCascadeRes = (await mock.invokeTool(
+      "interrupt",
+      { target: "ses_child_only", cascade: false },
+      "ses_root",
+    )) as {
+      output: {
+        targetID: string
+        interrupted: boolean
+        interruptedSessionIDs: string[]
+        stagedDiscarded: boolean
+      }
+    }
+    expect(nonCascadeRes.output).toEqual({
+      targetID: "ses_child_only",
+      interrupted: true,
+      interruptedSessionIDs: ["ses_child_only"],
+      stagedDiscarded: false,
+    })
+    expect(mock.interruptCalls).toEqual([{ sessionID: "ses_child_only" }])
+
+    // 4. Interrupting a forked /btw aside by alias works
+    const btwRes = (await mock.invokeTool("interrupt", { target: "btw-1" }, "ses_root")) as {
+      output: { targetID: string; interrupted: boolean; interruptedSessionIDs: string[] }
+    }
+    expect(btwRes.output.targetID).toBe("ses_btw")
+    expect(btwRes.output.interrupted).toBe(true)
+
+    // 5. Interrupting an unmaterialized staged session discards it and removes any watch
+    const staged = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Staged Detached", parentID: null },
+      "ses_root",
+    )) as { output: { sessionID: string } }
+    await mock.invokeTool("watch", { target: staged.output.sessionID, once: true }, "ses_root")
+
+    const stagedRes = (await mock.invokeTool("interrupt", { target: staged.output.sessionID }, "ses_root")) as {
+      output: {
+        targetID: string
+        interrupted: boolean
+        interruptedSessionIDs: string[]
+        stagedDiscarded: boolean
+      }
+    }
+    expect(stagedRes.output).toEqual({
+      targetID: staged.output.sessionID,
+      interrupted: false,
+      interruptedSessionIDs: [],
+      stagedDiscarded: true,
+    })
+    let stagedSendErr: unknown
+    try {
+      await mock.invokeTool("send", { to: staged.output.sessionID, message: "too late" }, "ses_root")
+    } catch (err) {
+      stagedSendErr = err
+    }
+    expect(stagedSendErr).toBeInstanceOf(Error)
+    expect((stagedSendErr as Error).message).toContain("Target session or alias not found")
+
+    // 6. Hierarchy jurisdiction:
+    // - Child/aside cannot interrupt sibling subagent, /btw aside, or external peer; CAN interrupt its own descendant or detached session it spawned.
+    // - Root governs its whole tree (including detached sessions spawned from its tree), and rejects external peers unless allowPeer: true.
+    mock.sessions.set(
+      "ses_sibling_a",
+      makeSessionInfo({ id: "ses_sibling_a", parentID: "ses_root", title: "Sibling A", agent: "explore", created: 2000, busy: 2100 }),
+    )
+    mock.sessions.set(
+      "ses_sibling_b",
+      makeSessionInfo({ id: "ses_sibling_b", parentID: "ses_root", title: "Sibling B", agent: "general", created: 2010, busy: 2100 }),
+    )
+    mock.sessions.set(
+      "ses_a_descendant",
+      makeSessionInfo({ id: "ses_a_descendant", parentID: "ses_sibling_a", title: "A Child", agent: "oracle", created: 2020, busy: 2100 }),
+    )
+    mock.sessions.set(
+      "ses_external_peer",
+      makeSessionInfo({ id: "ses_external_peer", title: "Other Window", agent: "meidocho", created: 2030, busy: 2100 }),
+    )
+
+    const expectDenied = async (input: Record<string, unknown>, callerID: string, snippet: string) => {
+      let caught: unknown
+      try {
+        await mock.invokeTool("interrupt", input, callerID)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain(snippet)
+    }
+
+    // Sibling A cannot interrupt Sibling B, /btw aside, or external peer
+    await expectDenied({ target: "ses_sibling_b" }, "ses_sibling_a", "may only interrupt its own descendants")
+    await expectDenied({ target: "ses_btw" }, "ses_sibling_a", "may only interrupt its own descendants")
+    await expectDenied(
+      { target: "ses_external_peer", allowPeer: true },
+      "ses_sibling_a",
+      "may only interrupt its own descendants",
+    )
+
+    // Forked /btw aside cannot interrupt root's child subagent
+    await expectDenied({ target: "ses_sibling_b" }, "ses_btw", "may only interrupt its own descendants")
+
+    // Sibling A CAN interrupt its own descendant
+    const ownChildRes = (await mock.invokeTool("interrupt", { target: "ses_a_descendant" }, "ses_sibling_a")) as {
+      output: { interrupted: boolean; interruptedSessionIDs: string[] }
+    }
+    expect(ownChildRes.output.interrupted).toBe(true)
+    expect(ownChildRes.output.interruptedSessionIDs).toEqual(["ses_a_descendant"])
+
+    // Detached session spawned by Sibling A via send({ create: { parentID: null } }) can be interrupted by Sibling A AND by Root
+    const detachedFromA = (await mock.invokeTool(
+      "send",
+      { create: { agent: "explore", parentID: null, title: "A Detached" }, message: "work", delivery: "wake" },
+      "ses_sibling_a",
+    )) as { output: { toSessionID: string } }
+    const detID = detachedFromA.output.toSessionID
+    const detInfo = mock.sessions.get(detID)!
+    mock.sessions.set(detID, { ...detInfo, time: { ...detInfo.time, busy: 2200 } })
+
+    await expectDenied({ target: detID }, "ses_sibling_b", "may only interrupt its own descendants")
+    const detStopByA = (await mock.invokeTool("interrupt", { target: detID }, "ses_sibling_a")) as {
+      output: { interrupted: boolean }
+    }
+    expect(detStopByA.output.interrupted).toBe(true)
+
+    // Re-mark busy and verify Root can also interrupt a detached session spawned inside its tree without allowPeer
+    mock.sessions.set(detID, { ...detInfo, time: { ...detInfo.time, busy: 2300, idle: 2201 } })
+    const detStopByRoot = (await mock.invokeTool("interrupt", { target: detID }, "ses_root")) as {
+      output: { interrupted: boolean }
+    }
+    expect(detStopByRoot.output.interrupted).toBe(true)
+
+    // Root cannot interrupt external top-level peer by default, but succeeds with allowPeer: true
+    await expectDenied({ target: "ses_external_peer" }, "ses_root", "pass allowPeer: true")
+    const peerStopByRoot = (await mock.invokeTool(
+      "interrupt",
+      { target: "ses_external_peer", allowPeer: true },
+      "ses_root",
+    )) as { output: { interrupted: boolean; interruptedSessionIDs: string[] } }
+    expect(peerStopByRoot.output.interrupted).toBe(true)
+    expect(peerStopByRoot.output.interruptedSessionIDs).toEqual(["ses_external_peer"])
   })
 })

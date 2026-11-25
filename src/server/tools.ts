@@ -4,6 +4,7 @@ import { Schema } from "effect"
 import {
   AsideKind,
   DeliveryMode,
+  META_KEY_SPAWNED_BY,
   ModelRefSchema,
   O3pSessionMetaSchema,
   type PluginConfig,
@@ -174,6 +175,20 @@ const WatchOutputSchema = Schema.Struct({
   delivery: DeliveryMode,
   once: Schema.Boolean,
   coveredByNativeReport: Schema.Boolean,
+})
+
+const InterruptInputSchema = Schema.Struct({
+  target: Schema.String,
+  cascade: Schema.optional(Schema.Boolean),
+  resume: Schema.optional(Schema.Boolean),
+  allowPeer: Schema.optional(Schema.Boolean),
+})
+
+const InterruptOutputSchema = Schema.Struct({
+  targetID: Schema.String,
+  interrupted: Schema.Boolean,
+  interruptedSessionIDs: Schema.Array(Schema.String),
+  stagedDiscarded: Schema.Boolean,
 })
 
 const ListInputSchema = Schema.Struct({
@@ -462,6 +477,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
           const parentID = input.create.parentID === undefined ? context.sessionID : input.create.parentID
           const staged = hub.stageSession({
             parentID,
+            spawnedBy: context.sessionID,
             agent: input.create.agent ?? null,
             model: input.create.model ?? null,
             title: input.create.title ?? null,
@@ -519,6 +535,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         if (input.immediate !== true) {
           const staged = hub.stageSession({
             parentID,
+            spawnedBy: context.sessionID,
             agent: input.agent ?? null,
             model: input.model ?? null,
             title: input.title ?? null,
@@ -543,6 +560,9 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
           agent: input.agent ?? null,
           model: input.model ?? null,
           title: input.title ?? null,
+          metadata: {
+            [META_KEY_SPAWNED_BY]: context.sessionID,
+          },
         })
         hub.markNewlyCreatedEmptySession(created.id)
 
@@ -616,6 +636,166 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             coveredByNativeReport: false,
           },
           content: `Watching ${record.targetID} (delivery=${record.delivery}, once=${record.once}).`,
+        }
+      },
+    })
+
+    editor.add({
+      name: "interrupt",
+      description:
+        "Interrupt a running subagent, `/btw` aside, `/sub` specialist, or peer session (`target`: sessionID or alias from `tools.session.peers`). Hierarchy jurisdiction: the root session governs its entire tree (descendants, `/btw`, `/sub`, and detached sessions spawned from it) and only touches external top-level peers when `allowPeer: true`; child and aside sessions may ONLY interrupt their own descendants or detached sessions they spawned. Recursively stops active descendants when `cascade` is true (default), discards unmaterialized staged IDs, and never interrupts self or ancestors.",
+      input: InterruptInputSchema,
+      output: InterruptOutputSchema,
+      options: { namespace: "session", codemode: true, pinned: true },
+      execute: async (input, context) => {
+        const targetID = await hub.resolveTargetSessionID(context.sessionID, input.target)
+
+        // 1. Walk caller's ancestor chain to enforce self/ancestor guard and determine caller's root.
+        if (targetID === context.sessionID) {
+          throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+        }
+        const callerSession = await sessionApi.get({ sessionID: context.sessionID }).catch(() => null)
+        const callerRootID = callerSession ? await hub.resolveRootSessionID(callerSession) : context.sessionID
+        const isRootCaller = context.sessionID === callerRootID
+
+        const callerVisited = new Set<string>([context.sessionID])
+        let cursor = callerSession
+        if (cursor) {
+          const callerMeta = parseSessionMeta(cursor.metadata)
+          if (callerMeta?.rootSessionID === targetID) {
+            throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+          }
+        }
+        while (cursor?.parentID && !callerVisited.has(cursor.parentID)) {
+          if (cursor.parentID === targetID) {
+            throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+          }
+          callerVisited.add(cursor.parentID)
+          cursor = await sessionApi.get({ sessionID: cursor.parentID }).catch(() => null)
+          if (cursor) {
+            const meta = parseSessionMeta(cursor.metadata)
+            if (meta?.rootSessionID === targetID) {
+              throw new Error(
+                "tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors",
+              )
+            }
+          }
+        }
+
+        // Helper: check whether `candidateID` has `ancestorID` strictly above it via `parentID`.
+        const isStrictDescendantOf = async (
+          initialParentID: string | null | undefined,
+          ancestorID: string,
+        ): Promise<boolean> => {
+          const visited = new Set<string>()
+          let pid = initialParentID ?? null
+          while (pid && !visited.has(pid)) {
+            if (pid === ancestorID) return true
+            visited.add(pid)
+            const parent = await sessionApi.get({ sessionID: pid }).catch(() => null)
+            pid = parent?.parentID ?? null
+          }
+          return false
+        }
+
+        // 2. Unmaterialized staged session handling (subject to the same jurisdiction rules).
+        const stagedSpec = hub.getStagedSession(targetID)
+        if (stagedSpec) {
+          const stagedOwnedByCaller =
+            stagedSpec.spawnedBy === context.sessionID ||
+            (await isStrictDescendantOf(stagedSpec.parentID, context.sessionID))
+          if (!stagedOwnedByCaller) {
+            if (!isRootCaller) {
+              throw new Error(
+                `tools.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
+              )
+            }
+            const inCallerTree =
+              (await isStrictDescendantOf(stagedSpec.parentID, callerRootID)) ||
+              (await hub.resolveRootSessionIDByID(stagedSpec.spawnedBy)) === callerRootID
+            if (!inCallerTree && input.allowPeer !== true) {
+              throw new Error(
+                `tools.session.interrupt denied: staged session ${targetID} belongs to another session tree; pass allowPeer: true to interrupt external peers`,
+              )
+            }
+          }
+
+          hub.discardStagedSession(targetID)
+          await hub.removeWatch({ watcherID: context.sessionID, targetID }).catch(() => 0)
+          return {
+            output: {
+              targetID,
+              interrupted: false,
+              interruptedSessionIDs: [],
+              stagedDiscarded: true,
+            },
+            content: `Discarded unmaterialized staged session ${targetID}.`,
+          }
+        }
+
+        // 3. Materialized session: verify existence and enforce hierarchy jurisdiction.
+        const targetSession = await sessionApi.get({ sessionID: targetID })
+        const spawnedBy =
+          typeof targetSession.metadata?.[META_KEY_SPAWNED_BY] === "string"
+            ? (targetSession.metadata[META_KEY_SPAWNED_BY] as string)
+            : null
+
+        if (!isRootCaller) {
+          const allowedForNonRoot =
+            spawnedBy === context.sessionID || (await isStrictDescendantOf(targetSession.parentID, context.sessionID))
+          if (!allowedForNonRoot) {
+            throw new Error(
+              `tools.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
+            )
+          }
+        } else {
+          const targetRootID = await hub.resolveRootSessionID(targetSession)
+          let belongsToRootTree = targetRootID === callerRootID
+          if (!belongsToRootTree && spawnedBy) {
+            belongsToRootTree =
+              spawnedBy === callerRootID || (await hub.resolveRootSessionIDByID(spawnedBy)) === callerRootID
+          }
+          if (!belongsToRootTree && input.allowPeer !== true) {
+            throw new Error(
+              `tools.session.interrupt denied: target ${targetID} belongs to an external session tree (root=${targetRootID}); pass allowPeer: true to interrupt external peers`,
+            )
+          }
+        }
+
+        const cascade = input.cascade !== false
+        const interruptedSessionIDs: string[] = []
+        const seen = new Set<string>()
+
+        const stopSubtree = async (sessionID: string, isRootTarget: boolean): Promise<boolean> => {
+          if (seen.has(sessionID)) return false
+          seen.add(sessionID)
+          const res = await sessionApi.interrupt({
+            sessionID,
+            ...(isRootTarget && input.resume !== undefined ? { resume: input.resume } : {}),
+          })
+          if (res.interrupted) {
+            interruptedSessionIDs.push(sessionID)
+          }
+          if (cascade) {
+            const children = await hub.listAllNonArchivedSessions(undefined, sessionID)
+            await Promise.all(children.map((child) => stopSubtree(child.id, false)))
+          }
+          return res.interrupted
+        }
+
+        const rootInterrupted = await stopSubtree(targetID, true)
+        const interrupted = rootInterrupted || interruptedSessionIDs.length > 0
+
+        return {
+          output: {
+            targetID,
+            interrupted,
+            interruptedSessionIDs,
+            stagedDiscarded: false,
+          },
+          content: interrupted
+            ? `Interrupted ${interruptedSessionIDs.length} session(s) starting at ${targetID}: ${interruptedSessionIDs.join(", ")}.`
+            : `Session ${targetID} was already idle (0 active executions interrupted).`,
         }
       },
     })

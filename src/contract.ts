@@ -79,6 +79,7 @@ export function parsePluginConfig(options: Record<string, unknown> = {}): Plugin
 
 export const META_KEY_SESSION = "o3pSession"
 export const META_KEY_HUB = "o3pSessionHub"
+export const META_KEY_SPAWNED_BY = "o3pSpawnedBy"
 
 export const DeliveryMode = Schema.Literals(["wake", "park"])
 export type DeliveryMode = typeof DeliveryMode.Type
