@@ -26,6 +26,7 @@ export interface WatchRecord extends WatchEntry {
 
 export interface SessionHubHost {
   readonly session: Plugin.Context["session"]
+  readonly agent?: Pick<Plugin.Context["agent"], "list" | "get">
   readonly location: Location.Info
   readonly config: PluginConfig
   readonly getReader?: () => Promise<SqliteSessionReader>
@@ -87,6 +88,7 @@ export interface SessionHub {
   setWakeHop(sessionID: string, hop: number): void
   stageSession(input: StageSessionInput): StagedSessionSpec
   getStagedSession(sessionID: string): StagedSessionSpec | undefined
+  listStagedSessions(): readonly StagedSessionSpec[]
   discardStagedSession(sessionID: string): boolean
   materializeStagedSession(sessionID: string, fallbackTitle?: string): Promise<SessionInfo | null>
   markNewlyCreatedEmptySession(sessionID: string): void
@@ -804,13 +806,40 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
     }
 
     if (host.config.enableSessionTools && "execute" in event.tools) {
+      let creatableSummary = ""
+      if (host.agent) {
+        const allAgents = (await host.agent.list().catch(() => null))?.data ?? []
+        const visible = allAgents.filter((item) => !item.hidden)
+        const caller =
+          visible.find((item) => item.id === event.agent) ??
+          allAgents.find((item) => item.id === event.agent) ??
+          visible.find((item) => item.mode !== "subagent")
+        let allowed: readonly typeof visible[number][]
+        if (!caller || caller.mode === "primary" || caller.mode === "all") {
+          allowed = visible
+        } else {
+          const allowlist = host.config.subagentCreateAllowlist[caller.id] ?? []
+          allowed = visible.filter((item) => item.mode !== "primary" && allowlist.includes(item.id))
+        }
+        if (allowed.length > 0) {
+          creatableSummary = ` Available \`agent\` values for \`create\`: ${allowed.map((item) => `\`${item.id}\` (${item.mode})`).join(", ")}.`
+        } else {
+          creatableSummary = ` Your agent (\`${caller?.id ?? event.agent}\`) is not permitted to create new child sessions; use \`peers\`/\`read\`/\`send({ to })\` with existing sessions instead.`
+        }
+      }
+
+      const capNote =
+        host.config.maxTreeSessions > 0
+          ? ` Total sessions spawned under a root tree are capped at ${host.config.maxTreeSessions}.`
+          : ""
+
       event.system.push({
         type: "text",
         text: [
           "<o3p-session-os>",
           "Code Mode `tools.session.*` manages child, aside, and peer sessions in one JS `execute` call.",
-          "- Discover nodes with `tools.session.peers({})`; `tools.session.create({ agent, title, ... })` stages an ID in memory (materialized only on first `send`), or pass `create: { agent, title }` directly to `send` (`agent` is required; omitting `model` uses that agent's configured default model; only `primary`/`all` agents may create a `primary`-agent session).",
-          "- `tools.session.send({ to, create, message, delivery })`: `wake` triggers/steers a turn immediately (auto-downgrades to `park` past hop limit); `park` queues silently for next turn.",
+          `- Discover nodes with \`tools.session.peers({})\`; \`tools.session.create({ agent, title, ... })\` stages an ID in memory (materialized only on first \`send\`), or pass \`create: { agent, title }\` directly to \`send\` (\`agent\` is required; omitting \`model\` uses that agent's configured default model; check \`tools.opencode.models({})\` if an explicit model override is needed).${creatableSummary}${capNote}`,
+          "- `tools.session.send({ to, create, message, delivery })`: `wake` triggers/steers a turn immediately (auto-downgrades to `park` past hop limit); `park` queues silently for next turn. Avoid repeatedly polling `read` or sending progress-nag `send` messages to an already-running session unless you have concrete new instructions or corrections.",
           "- `tools.session.interrupt({ target, cascade, resume, allowPeer })` stops a running session (and its descendant subtree by default): root may interrupt its whole session tree (`/btw`, `/sub`, descendants, and detached sessions spawned from it) plus external peers only when `allowPeer: true`; child/aside sessions may ONLY interrupt their own descendants or detached sessions they spawned.",
           "- Direct child sessions (`parentID === self`: the default for `create`, and `/sub` relative to root; excluding `ses_aut_*` automation runs) auto-report their final assistant reply to `parentID` and wake it when a turn finishes — no `watch` or manual child `send` needed; `watch` on a direct child is a safe no-op returning `coveredByNativeReport: true`.",
           "- Detached sessions (`parentID: null`), `/btw` forks, peers, non-parent watchers (e.g. watching a grandchild), and `ses_aut_*` automation runs do NOT auto-report to you; use `tools.session.watch({ target, once, delivery })` or `tools.session.wait({ sessionID })` + `read`.",
@@ -896,6 +925,7 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
     },
     stageSession,
     getStagedSession: (sessionID: string) => stagedSessions.get(sessionID),
+    listStagedSessions: () => Array.from(stagedSessions.values()),
     discardStagedSession: (sessionID: string) => stagedSessions.delete(sessionID),
     materializeStagedSession,
     markNewlyCreatedEmptySession: (sessionID: string) => {

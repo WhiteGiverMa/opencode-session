@@ -355,6 +355,38 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     return all.find((item) => item.mode !== "subagent" && !item.hidden) ?? null
   }
 
+  const assertTreeSessionBudget = async (
+    callerSessionID: string,
+    action: "create" | "send",
+  ): Promise<void> => {
+    const cap = config.maxTreeSessions
+    if (cap <= 0) return
+    const callerSession = await sessionApi.get({ sessionID: callerSessionID }).catch(() => null)
+    const rootSessionID = callerSession ? await hub.resolveRootSessionID(callerSession) : callerSessionID
+    const hubItems = await hub.listHub(rootSessionID)
+    const counted = new Set<string>()
+    for (const item of hubItems) {
+      if (!item.archived) {
+        counted.add(item.sessionID)
+      }
+    }
+    for (const staged of hub.listStagedSessions()) {
+      if (counted.has(staged.sessionID)) continue
+      const stagedRoot =
+        staged.parentID !== null
+          ? await hub.resolveRootSessionIDByID(staged.parentID)
+          : await hub.resolveRootSessionIDByID(staged.spawnedBy)
+      if (stagedRoot === rootSessionID) {
+        counted.add(staged.sessionID)
+      }
+    }
+    if (counted.size >= cap) {
+      throw new Error(
+        `tools.session.${action} denied: session tree ${rootSessionID} reached maxTreeSessions limit (${counted.size}/${cap}); reuse an existing session or discard unused staged sessions`,
+      )
+    }
+  }
+
   const validateRequestedAgent = async (
     rawAgent: string | undefined,
     callerAgentID: string | undefined,
@@ -383,15 +415,30 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     if (targetInfo.hidden) {
       throw new Error(`tools.session.${action} cannot spawn hidden internal agent "${trimmed}"`)
     }
-    if (targetInfo.mode === "primary") {
-      const callerInfo = await resolveCallerAgentInfo(callerAgentID, callerSessionID)
-      if (!callerInfo || !canSpawnPrimaryAgent(callerInfo.mode)) {
-        const callerLabel = callerInfo ? `${callerInfo.id} (mode=${callerInfo.mode})` : (callerAgentID ?? "unknown")
+
+    const callerInfo = await resolveCallerAgentInfo(callerAgentID, callerSessionID)
+    const callerIsPrimaryOrAll = Boolean(callerInfo && canSpawnPrimaryAgent(callerInfo.mode))
+
+    if (targetInfo.mode === "primary" && !callerIsPrimaryOrAll) {
+      const callerLabel = callerInfo ? `${callerInfo.id} (mode=${callerInfo.mode})` : (callerAgentID ?? "unknown")
+      throw new Error(
+        `tools.session.${action} denied: caller ${callerLabel} cannot create primary agent "${targetInfo.id}"; only agents with mode "primary" or "all" may create primary-agent sessions`,
+      )
+    }
+
+    if (!callerIsPrimaryOrAll && callerInfo) {
+      const allowedTargets = config.subagentCreateAllowlist[callerInfo.id] ?? []
+      if (!allowedTargets.includes(targetInfo.id)) {
+        const allowNote =
+          allowedTargets.length > 0
+            ? `allowed targets for "${callerInfo.id}": ${allowedTargets.join(", ")}`
+            : `agent "${callerInfo.id}" is not allowed to create child sessions`
         throw new Error(
-          `tools.session.${action} denied: caller ${callerLabel} cannot create primary agent "${targetInfo.id}"; only agents with mode "primary" or "all" may create primary-agent sessions`,
+          `tools.session.${action} denied: subagent ${callerInfo.id} cannot create "${targetInfo.id}" (${allowNote})`,
         )
       }
     }
+
     return targetInfo.id
   }
 
@@ -539,7 +586,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "send",
       description:
-        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. When using `create`, `create.agent` is required, omitting `create.model` uses that agent's configured default model, and only callers with mode `primary` or `all` may create a `primary`-agent session. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
+        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. When using `create`, `create.agent` is required (see `<o3p-session-os>` for creatable agent IDs; omit `create.model` to use that agent's configured default model), primary-agent creation is restricted to `primary`/`all` callers, and subagent creation follows `subagentCreateAllowlist` (default: `general` -> `explore`) plus the tree-wide `maxTreeSessions` cap. Avoid repeated `read`/`send` progress nags while a target is running unless delivering concrete new instructions. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
       input: SendInputSchema,
       output: SendOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
@@ -549,6 +596,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
           toSessionID = await hub.resolveTargetSessionID(context.sessionID, input.to)
         } else if (input.create !== undefined) {
           const agent = await validateRequestedAgent(input.create.agent, context.agent, context.sessionID, "send")
+          await assertTreeSessionBudget(context.sessionID, "send")
           const parentID = input.create.parentID === undefined ? context.sessionID : input.create.parentID
           const staged = hub.stageSession({
             parentID,
@@ -580,7 +628,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "read",
       description:
-        "Read messages from a session transcript by 1-based positive or negative message index slice (like file read). Defaults to offset=-20, limit=20. Tool calls and reasoning blocks are omitted unless includeTools/includeReasoning are true.",
+        "Read messages from a session transcript by 1-based positive or negative message index slice (like file read). Omitting `offset` anchors to the tail (`limit > 0` returns the newest `limit` messages chronologically, default 20; `limit < 0` returns newest-first). Tool calls and reasoning blocks are omitted unless includeTools/includeReasoning are true.",
       input: ReadInputSchema,
       output: ReadOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
@@ -601,12 +649,13 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "create",
       description:
-        "Stage a new session ID in memory (materialized into the session store only upon its first tools.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately). Requires an explicit `agent`; omit `model` to use that agent's configured default model. Only callers with mode `primary` or `all` may create a `primary`-agent session.",
+        "Stage a new session ID in memory (materialized into the session store only upon its first tools.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately). Requires an explicit `agent` (see `<o3p-session-os>` for creatable agent IDs; omit `model` to use that agent's configured default model, or inspect `tools.opencode.models({})` for overrides). Only `primary`/`all` callers may create a `primary`-agent session; subagent callers follow `subagentCreateAllowlist` (default: `general` -> `explore`), bounded by the tree-wide `maxTreeSessions` cap.",
       input: CreateInputSchema,
       output: CreateOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
       execute: async (input, context) => {
         const agent = await validateRequestedAgent(input.agent, context.agent, context.sessionID, "create")
+        await assertTreeSessionBudget(context.sessionID, "create")
         const parentID = input.parentID === undefined ? context.sessionID : input.parentID
         if (input.immediate !== true) {
           const staged = hub.stageSession({

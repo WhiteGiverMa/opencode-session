@@ -1878,11 +1878,11 @@ describe("opencode-session server plugin", () => {
     // - Root governs its whole tree (including detached sessions spawned from its tree), and rejects external peers unless allowPeer: true.
     mock.sessions.set(
       "ses_sibling_a",
-      makeSessionInfo({ id: "ses_sibling_a", parentID: "ses_root", title: "Sibling A", agent: "explore", created: 2000, busy: 2100 }),
+      makeSessionInfo({ id: "ses_sibling_a", parentID: "ses_root", title: "Sibling A", agent: "general", created: 2000, busy: 2100 }),
     )
     mock.sessions.set(
       "ses_sibling_b",
-      makeSessionInfo({ id: "ses_sibling_b", parentID: "ses_root", title: "Sibling B", agent: "general", created: 2010, busy: 2100 }),
+      makeSessionInfo({ id: "ses_sibling_b", parentID: "ses_root", title: "Sibling B", agent: "explore", created: 2010, busy: 2100 }),
     )
     mock.sessions.set(
       "ses_a_descendant",
@@ -2071,5 +2071,131 @@ describe("opencode-session server plugin", () => {
       "ses_hybrid",
     )) as { output: { agent: string } }
     expect(hybridSpawnPrimary.output.agent).toBe("meidocho")
+
+    // 5. Subagent allowlist: general can spawn explore repeatedly, cannot spawn general/oracle; explore cannot spawn anything
+    await expectRejected(
+      "create",
+      { agent: "general", title: "General Spawns General" },
+      "ses_general",
+      'subagent general cannot create "general" (allowed targets for "general": explore)',
+    )
+    await expectRejected(
+      "send",
+      { create: { agent: "oracle", title: "General Spawns Oracle" }, message: "review" },
+      "ses_general",
+      'subagent general cannot create "oracle" (allowed targets for "general": explore)',
+    )
+    await expectRejected(
+      "create",
+      { agent: "explore", title: "Explore Spawns Explore" },
+      "ses_explore",
+      'subagent explore cannot create "explore" (agent "explore" is not allowed to create child sessions)',
+    )
+
+    // General is NOT per-caller count-limited for allowed explore targets (multiple explores succeed under the tree cap)
+    const exp1 = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Explore 1" },
+      "ses_general",
+    )) as { output: { agent: string; sessionID: string } }
+    const exp2 = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Explore 2" },
+      "ses_general",
+    )) as { output: { agent: string; sessionID: string } }
+    expect(exp1.output.agent).toBe("explore")
+    expect(exp2.output.agent).toBe("explore")
+
+    // 6. Context guidance lists creatable agent IDs tailored to caller mode/allowlist and includes anti-nag guidance
+    const primaryCtx: SessionHooks["context"] = {
+      sessionID: asSessionID("ses_root"),
+      agent: asAgentID("meidocho"),
+      model: asModelRef("openai", "gpt-5"),
+      system: [],
+      messages: [],
+      options: {},
+      tools: { execute: { description: "code mode", input: {} } },
+    }
+    await mock.fireHook("context", primaryCtx)
+    const primarySys = primaryCtx.system.map((p) => p.text).join("\n")
+    expect(primarySys).toContain("Available `agent` values for `create`:")
+    expect(primarySys).toContain("`meidocho` (primary)")
+    expect(primarySys).toContain("`explore` (subagent)")
+    expect(primarySys).toContain("Avoid repeatedly polling `read` or sending progress-nag `send`")
+
+    const generalCtx: SessionHooks["context"] = {
+      sessionID: asSessionID("ses_general"),
+      agent: asAgentID("general"),
+      model: asModelRef("openai", "gpt-5"),
+      system: [],
+      messages: [],
+      options: {},
+      tools: { execute: { description: "code mode", input: {} } },
+    }
+    await mock.fireHook("context", generalCtx)
+    const generalSys = generalCtx.system.map((p) => p.text).join("\n")
+    expect(generalSys).toContain("Available `agent` values for `create`: `explore` (subagent).")
+    expect(generalSys).not.toContain("`meidocho` (primary)")
+
+    const exploreCtx: SessionHooks["context"] = {
+      sessionID: asSessionID("ses_explore"),
+      agent: asAgentID("explore"),
+      model: asModelRef("openai", "gpt-5"),
+      system: [],
+      messages: [],
+      options: {},
+      tools: { execute: { description: "code mode", input: {} } },
+    }
+    await mock.fireHook("context", exploreCtx)
+    const exploreSys = exploreCtx.system.map((p) => p.text).join("\n")
+    expect(exploreSys).toContain("is not permitted to create new child sessions")
+  })
+
+  test("maxTreeSessions caps total non-archived materialized + staged sessions in a root tree", async () => {
+    const mock = createMockHarness({ maxTreeSessions: 3 })
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root", agent: "meidocho" }))
+    mock.sessions.set(
+      "ses_general",
+      makeSessionInfo({ id: "ses_general", parentID: "ses_root", title: "Worker", agent: "general" }),
+    )
+    // Archived /btw aside should NOT count against the active tree cap
+    mock.sessions.set(
+      "ses_btw_archived",
+      makeSessionInfo({ id: "ses_btw_archived", title: "Archived BTW", agent: "meidocho", archived: 1200 }),
+    )
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    // Tree currently has 1 non-archived child (ses_general). Creating 2 more staged explores reaches 3/3.
+    const s1 = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Exp 1" },
+      "ses_general",
+    )) as { output: { sessionID: string } }
+    const s2 = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Exp 2" },
+      "ses_general",
+    )) as { output: { sessionID: string } }
+
+    // 4th session in the same tree must be rejected
+    let capErr: unknown
+    try {
+      await mock.invokeTool("create", { agent: "explore", title: "Exp 3 Over Cap" }, "ses_general")
+    } catch (err) {
+      capErr = err
+    }
+    expect(capErr).toBeInstanceOf(Error)
+    expect((capErr as Error).message).toContain("reached maxTreeSessions limit (3/3)")
+
+    // Discarding an unused staged session frees one slot immediately
+    await mock.invokeTool("interrupt", { target: s2.output.sessionID }, "ses_general")
+    const s3 = (await mock.invokeTool(
+      "create",
+      { agent: "explore", title: "Exp 3 After Free" },
+      "ses_general",
+    )) as { output: { sessionID: string } }
+    expect(s3.output.sessionID).toBeTruthy()
+    expect(s1.output.sessionID).toBeTruthy()
   })
 })

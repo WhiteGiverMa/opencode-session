@@ -29,6 +29,7 @@ export async function createSessionServer(
 
   const hub = createSessionHub({
     session: ctx.session,
+    agent: ctx.agent,
     location: ctx.location,
     config,
     getReader,

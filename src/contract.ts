@@ -13,9 +13,17 @@ export const DEFAULT_READONLY_BLOCKED_TOOLS = [
   "openviking_forget",
 ] as const
 
+export const DEFAULT_SUBAGENT_CREATE_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  general: ["explore"],
+}
+
+export const DEFAULT_MAX_TREE_SESSIONS = 10
+
 export interface PluginConfig {
   readonly enabled: boolean
   readonly maxWakeHops: number
+  readonly maxTreeSessions: number
+  readonly subagentCreateAllowlist: Readonly<Record<string, readonly string[]>>
   readonly btwReadonlyByDefault: boolean
   readonly readonlyBlockedTools: readonly string[]
   readonly enableSessionTools: boolean
@@ -26,6 +34,8 @@ export interface PluginConfig {
 const KNOWN_OPTION_KEYS = new Set([
   "enabled",
   "maxWakeHops",
+  "maxTreeSessions",
+  "subagentCreateAllowlist",
   "btwReadonlyByDefault",
   "readonlyBlockedTools",
   "enableSessionTools",
@@ -49,6 +59,37 @@ export function parsePluginConfig(options: Record<string, unknown> = {}): Plugin
   if (typeof hops !== "number" || !Number.isSafeInteger(hops) || hops < 0 || hops > 20) {
     throw new Error(`[${PLUGIN_ID}] Option "maxWakeHops" must be an integer between 0 and 20`)
   }
+  const maxTreeSessions = options.maxTreeSessions ?? DEFAULT_MAX_TREE_SESSIONS
+  if (
+    typeof maxTreeSessions !== "number" ||
+    !Number.isSafeInteger(maxTreeSessions) ||
+    maxTreeSessions < 0 ||
+    maxTreeSessions > 100
+  ) {
+    throw new Error(`[${PLUGIN_ID}] Option "maxTreeSessions" must be an integer between 0 and 100`)
+  }
+  let subagentCreateAllowlist: Readonly<Record<string, readonly string[]>> = DEFAULT_SUBAGENT_CREATE_ALLOWLIST
+  if (options.subagentCreateAllowlist !== undefined) {
+    const raw = options.subagentCreateAllowlist
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Error(
+        `[${PLUGIN_ID}] Option "subagentCreateAllowlist" must be a record mapping caller agent IDs to allowed target agent ID arrays`,
+      )
+    }
+    const parsed: Record<string, readonly string[]> = {}
+    for (const [caller, targets] of Object.entries(raw)) {
+      if (
+        !Array.isArray(targets) ||
+        !targets.every((item) => typeof item === "string" && item.trim().length > 0)
+      ) {
+        throw new Error(
+          `[${PLUGIN_ID}] Option "subagentCreateAllowlist.${caller}" must be an array of non-empty agent IDs`,
+        )
+      }
+      parsed[caller.trim()] = targets.map((item) => item.trim())
+    }
+    subagentCreateAllowlist = parsed
+  }
   let blocked: readonly string[] = DEFAULT_READONLY_BLOCKED_TOOLS
   if (options.readonlyBlockedTools !== undefined) {
     if (
@@ -69,6 +110,8 @@ export function parsePluginConfig(options: Record<string, unknown> = {}): Plugin
   return {
     enabled: bool("enabled", true),
     maxWakeHops: hops,
+    maxTreeSessions,
+    subagentCreateAllowlist,
     btwReadonlyByDefault: bool("btwReadonlyByDefault", true),
     readonlyBlockedTools: blocked,
     enableSessionTools: bool("enableSessionTools", true),
