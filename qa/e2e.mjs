@@ -559,7 +559,8 @@ async function main() {
     console.log("[pass] 9. tools.session.interrupt aborts a live streaming subagent by alias & settles state=\"cancelled\"")
 
     // Case 7: Guardrails on creation (create & send({ create })) — missing agent rejected,
-    // subagent cannot CREATE a primary agent, primary caller can still create primary,
+    // subagent allowlist (general -> explore allowed, general -> general/build denied),
+    // tail-anchored read({ limit: 1 }), creatable agents advertised in <o3p-session-os>,
     // and mesh send({ to: "root" }) from subagent to an existing primary session stays allowed.
     const guardRoot = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Guard Root" })).json.data
     plans.set("sub_guard_probe", [
@@ -587,8 +588,16 @@ async function main() {
                 } catch (err) {
                   inlinePrimaryErr = String(err?.message ?? err);
                 }
+                let spawnGeneralErr = null;
+                try {
+                  await tools.session.create({ agent: "general", title: "Sub Spawn General" });
+                } catch (err) {
+                  spawnGeneralErr = String(err?.message ?? err);
+                }
+                // general IS allowed to create explore (default allowlist)
+                const subExplore = await tools.session.create({ agent: "explore", title: "Allowed Explore" });
                 const toRoot = await tools.session.send({ to: "root", message: "mesh ping to root", delivery: "park" });
-                return { missingErr, spawnPrimaryErr, inlinePrimaryErr, toRootSessionID: toRoot.toSessionID };
+                return { missingErr, spawnPrimaryErr, inlinePrimaryErr, spawnGeneralErr, subExploreAgent: subExplore.agent, toRootSessionID: toRoot.toSessionID };
               `,
             },
           },
@@ -611,17 +620,20 @@ async function main() {
                 }
                 // Primary caller CAN create another primary-agent session (e.g. build -> build).
                 const peerPrimary = await tools.session.create({ agent: "build", parentID: null, title: "Peer Primary" });
-                // Spawn a general subagent (which has execute) to verify subagent-mode blocks creating primary but can still send({ to: "root" }).
+                // Spawn a general subagent (which has execute) to verify allowlist, primary block, and mesh send({ to: "root" }).
                 const sub = await tools.session.send({
                   create: { agent: "general", title: "Guard Probe Sub" },
                   message: "QA_CASE=sub_guard_probe Run guardrail checks",
                   delivery: "wake"
                 });
                 await tools.session.wait({ sessionID: sub.toSessionID });
+                // Omitted offset with limit=1 must return the newest message (SUB_GUARD_PROBE_DONE), not the opening message.
+                const tailOne = await tools.session.read({ sessionID: sub.toSessionID, limit: 1 });
                 const subSlice = await tools.session.read({ sessionID: sub.toSessionID, offset: -4, limit: 4, includeTools: true });
                 return {
                   primaryMissingErr,
                   peerPrimaryAgent: peerPrimary.agent,
+                  tailOneTexts: tailOne.messages.flatMap((m) => m.blocks.map((b) => b.text)),
                   subToolTexts: subSlice.messages.flatMap((m) => m.blocks.map((b) => b.text))
                 };
               `,
@@ -636,17 +648,32 @@ async function main() {
     await api(`/api/experimental/session/${guardRoot.id}/wait`, "POST")
 
     const guardCaps = captures.filter((c) => c.messages.some((m) => messageText(m).includes("QA_CASE=guard_driver")))
+    assert(
+      guardCaps[0]?.system.includes("Available `agent` values for `create`:"),
+      "primary <o3p-session-os> must advertise creatable agent IDs",
+    )
+    const subGuardCap = captures.find((c) => c.caseName === "sub_guard_probe")
+    assert(
+      subGuardCap?.system.includes("Available `agent` values for `create`: `explore` (subagent)."),
+      `general <o3p-session-os> should advertise only explore as creatable, got: ${subGuardCap?.system}`,
+    )
     const guardToolMsg = guardCaps.flatMap((c) => c.messages).find((m) => m.role === "tool")
     const guardToolText = typeof guardToolMsg?.content === "string" ? guardToolMsg.content : JSON.stringify(guardToolMsg?.content ?? "")
     const guardResult = JSON.parse(guardToolText)
     assert.equal(guardResult.peerPrimaryAgent, "build", `primary should be able to create primary: ${guardToolText}`)
     assert(guardResult.primaryMissingErr && guardResult.primaryMissingErr.includes("agent"), `missing agent on primary create must fail: ${guardToolText}`)
+    assert(
+      guardResult.tailOneTexts.some((t) => t.includes("SUB_GUARD_PROBE_DONE")),
+      `read({ limit: 1 }) without offset must return the newest tail message, got: ${JSON.stringify(guardResult.tailOneTexts)}`,
+    )
     const subJoined = guardResult.subToolTexts.join("\n")
     assert(subJoined.includes("create.agent: Missing key"), `missing agent on send({create}) must fail schema validation: ${subJoined}`)
     assert(subJoined.includes("tools.session.create denied: caller general (mode=subagent)"), `subagent creating primary via create must be denied: ${subJoined}`)
     assert(subJoined.includes("tools.session.send denied: caller general (mode=subagent)"), `subagent creating primary via send({create}) must be denied: ${subJoined}`)
+    assert(subJoined.includes('subagent general cannot create'), `general creating general must be denied by allowlist: ${subJoined}`)
+    assert(subJoined.includes('subExploreAgent') && subJoined.includes('explore'), `general creating explore must succeed: ${subJoined}`)
     assert(subJoined.includes(guardRoot.id), `subagent mesh send({ to: "root" }) must remain allowed: ${subJoined}`)
-    console.log("[pass] 10. explicit agent & create-only primary/all guard verified live (mesh send to root allowed)")
+    console.log("[pass] 10. allowlist, tree cap, creatable-agent prompt discovery & tail-anchored read verified live")
 
     console.log("\nALL E2E SERVER & CODEMODE CHECKS PASSED!")
   } finally {

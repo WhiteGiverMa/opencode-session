@@ -27,19 +27,19 @@ Core primitives use `pinned: true` so their TypeScript signatures appear inline 
 #### Inspection
 
 - `list` / `info`: List sessions or inspect metadata and token/message counts without dumping transcripts.
-- `read`: Slice transcripts forward or backward with positive/negative `offset` and `limit`, plus `includeTools` and `includeReasoning` switches.
+- `read`: Slice transcripts forward or backward with positive/negative `offset` and `limit`, plus `includeTools` and `includeReasoning` switches; omitting `offset` anchors to the tail (`limit > 0` returns the newest `limit` messages chronologically, default `20`; `limit < 0` returns newest-first).
 - `search`: Literal substring search across one or all sessions.
 
 #### Lifecycle, Messaging & Control
 
 - `peers`: Discover the full current session tree (root, descendants, `/btw`, `/sub`) and active top-level peers in the project with stable aliases and live status.
 - `create`: Stages a valid `ses_...` ID in memory and materializes into the store only upon its first `send` (pass `immediate: true` to persist empty immediately).
-  - Requires an explicit non-empty `agent` (rejecting unknown or hidden internal agents); omitting `model` uses that agent's configured default model.
-  - Creation gate: only callers whose agent mode is `primary` or `all` may create a `primary`-agent session.
-- `send`: Mesh-messages any existing/staged session (`to`), or spawns inline (`create: { agent, title, ... }`, enforcing the same explicit `agent` requirement and `primary`/`all` creation gate).
+  - Requires an explicit non-empty `agent` (`<o3p-session-os>` advertises creatable agent IDs for the current caller and rejects unknown or hidden internal agents); omitting `model` uses that agent's configured default model.
+  - Creation gate & tree budget: only callers whose agent mode is `primary` or `all` may create a `primary`-agent session; `subagent` callers follow `subagentCreateAllowlist` (default: `general` may spawn `explore` without per-caller count limits, while other subagents cannot create), bounded by the tree-wide `maxTreeSessions` cap (default `10`).
+- `send`: Mesh-messages any existing/staged session (`to`), or spawns inline (`create: { agent, title, ... }`, enforcing the same explicit `agent`, allowlist, and tree cap rules).
   - Zero implicit context leakage: transmits only the explicit `message` string; recipients pull transcripts on demand via `read`.
   - Native reporting semantics: direct children (`parentID === currentSession`, including `create` defaults and `/sub`) auto-report their final reply to the parent and wake it at turn end, so neither `watch` nor a manual child `send` is needed; detached sessions (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not auto-report to the sender.
-  - Delivery & loop protection: supports `wake` and `park` delivery; consecutive automatic wakes beyond `maxWakeHops` (default `3`) downgrade cleanly to `park` without dropping messages.
+  - Delivery & loop protection: supports `wake` and `park` delivery; consecutive automatic wakes beyond `maxWakeHops` (default `3`) downgrade cleanly to `park` without dropping messages; prompt guidance discourages repetitive `read`/`send` progress nagging while a target is running.
 - `interrupt`: Stops a running session by `sessionID` or `peers` alias, recursively stops active descendants when `cascade` is true (default), and discards unmaterialized staged IDs.
   - Hierarchical jurisdiction: the root session governs its entire tree (including `/btw`, `/sub`, descendants, and detached sessions spawned from it) and requires `allowPeer: true` for external top-level peers.
   - Child and aside sessions may only interrupt their own descendants or detached sessions they spawned, never self, ancestors, or siblings.
@@ -92,6 +92,8 @@ Disable the built-in modal `/btw` plugin once via `/plugins` -> `Ctrl+A` -> togg
 | --- | --- | --- |
 | `enabled` | `true` | Enable or disable this plugin |
 | `maxWakeHops` | `3` | Maximum consecutive automatic `wake` hops before downgrading to `park` (reset to `0` on human prompt) |
+| `maxTreeSessions` | `10` | Maximum non-archived child/staged sessions allowed under one root tree (`0` = unlimited) |
+| `subagentCreateAllowlist` | `{ "general": ["explore"] }` | Per-subagent allowlist of target agents permitted in `session.create` / `send({ create })` (unlisted subagents cannot create) |
 | `btwReadonlyByDefault` | `true` | Lock workspace write tools on newly created `/btw` asides while keeping `shell` |
 | `readonlyBlockedTools` | `["write", "edit", "lsp_rename", ...]` | Tools stripped from model context while the read-only lock is active |
 | `enableSessionTools` | `true` | Register the Code Mode `tools.session.*` namespace |
