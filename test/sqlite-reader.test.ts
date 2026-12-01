@@ -998,6 +998,39 @@ describe("read offset and limit slicing", () => {
     expect(output.hasMoreAfter).toBe(false)
   })
 
+  test("omitted offset anchors to the tail for both positive and negative limits", () => {
+    const fixture = createFixture(seedSlicingFixture)
+    const reader = createSqliteReader({ dbPath: fixture.dbPath })
+
+    // `{ limit: 2 }` must return the newest 2 messages (29, 30), never stale messages starting at count - 20.
+    const tailAsc = reader.read({ sessionID: "ses_slice", limit: 2 })
+    expect(tailAsc.messages.map((message) => message.index)).toEqual([29, 30])
+    expect(tailAsc.range).toEqual({ start: 29, end: 30, reverse: false })
+    expect(tailAsc.hasMoreBefore).toBe(true)
+    expect(tailAsc.hasMoreAfter).toBe(false)
+
+    // `{ limit: -2 }` returns the newest 2 messages in reverse chronological order (30, 29).
+    const tailDesc = reader.read({ sessionID: "ses_slice", limit: -2 })
+    expect(tailDesc.messages.map((message) => message.index)).toEqual([30, 29])
+    expect(tailDesc.range).toEqual({ start: 29, end: 30, reverse: true })
+    expect(tailDesc.hasMoreBefore).toBe(true)
+    expect(tailDesc.hasMoreAfter).toBe(false)
+
+    // Even when total messages <= 20, `{ limit: 2 }` still returns the tail, not the opening messages.
+    const smallFixture = createFixture((db) => {
+      insertSession(db, { id: "ses_short", title: "Short Session", updatedAt: 10_000 })
+      for (let seq = 1; seq <= 5; seq += 1) {
+        insertMessage(db, userMessage(`msg_s_${seq}`, "ses_short", seq, `short ${seq}`, 1000 + seq))
+      }
+    })
+    const shortReader = createSqliteReader({ dbPath: smallFixture.dbPath })
+    const shortTail = shortReader.read({ sessionID: "ses_short", limit: 2 })
+    expect(shortTail.messages.map((message) => message.index)).toEqual([4, 5])
+    expect(shortTail.range).toEqual({ start: 4, end: 5, reverse: false })
+    expect(shortTail.hasMoreBefore).toBe(true)
+    expect(shortTail.hasMoreAfter).toBe(false)
+  })
+
   test("a positive offset reads forward from that 1-based index", () => {
     const fixture = createFixture(seedSlicingFixture)
     const reader = createSqliteReader({ dbPath: fixture.dbPath })

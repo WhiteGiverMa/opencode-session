@@ -892,10 +892,12 @@ function emptySlice<T>(): SliceResult<T> {
  * 1-based window even when `reverse` puts the newest message first.
  */
 function sliceMessages<T>(messages: readonly T[], offsetInput: number | undefined, limitInput: number | undefined): SliceResult<T> {
-  const offset = offsetInput ?? -20
   const limit = limitInput ?? 20
-  if (!Number.isSafeInteger(offset)) throw new Error("[o3p.session] offset must be a safe integer")
   if (!Number.isSafeInteger(limit)) throw new Error("[o3p.session] limit must be a safe integer")
+  // Anchor omitted `offset` to the tail so `{ limit: 2 }` returns the newest 2
+  // messages in chronological order and `{ limit: -2 }` returns them newest-first.
+  const offset = offsetInput ?? (limit < 0 ? -1 : -Math.max(1, limit))
+  if (!Number.isSafeInteger(offset)) throw new Error("[o3p.session] offset must be a safe integer")
   const count = messages.length
   if (count === 0 || limit === 0) return emptySlice()
 
