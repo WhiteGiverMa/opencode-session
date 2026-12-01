@@ -558,6 +558,96 @@ async function main() {
     )
     console.log("[pass] 9. tools.session.interrupt aborts a live streaming subagent by alias & settles state=\"cancelled\"")
 
+    // Case 7: Guardrails on creation (create & send({ create })) — missing agent rejected,
+    // subagent cannot CREATE a primary agent, primary caller can still create primary,
+    // and mesh send({ to: "root" }) from subagent to an existing primary session stays allowed.
+    const guardRoot = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Guard Root" })).json.data
+    plans.set("sub_guard_probe", [
+      {
+        calls: [
+          {
+            name: "execute",
+            args: {
+              code: `
+                let missingErr = null;
+                try {
+                  await tools.session.send({ create: { title: "Missing Agent" }, message: "nope" });
+                } catch (err) {
+                  missingErr = String(err?.message ?? err);
+                }
+                let spawnPrimaryErr = null;
+                try {
+                  await tools.session.create({ agent: "build", title: "Sub Spawn Build" });
+                } catch (err) {
+                  spawnPrimaryErr = String(err?.message ?? err);
+                }
+                let inlinePrimaryErr = null;
+                try {
+                  await tools.session.send({ create: { agent: "build", title: "Sub Inline Build" }, message: "nope" });
+                } catch (err) {
+                  inlinePrimaryErr = String(err?.message ?? err);
+                }
+                const toRoot = await tools.session.send({ to: "root", message: "mesh ping to root", delivery: "park" });
+                return { missingErr, spawnPrimaryErr, inlinePrimaryErr, toRootSessionID: toRoot.toSessionID };
+              `,
+            },
+          },
+        ],
+      },
+      { text: "SUB_GUARD_PROBE_DONE" },
+    ])
+    plans.set("guard_driver", [
+      {
+        calls: [
+          {
+            name: "execute",
+            args: {
+              code: `
+                let primaryMissingErr = null;
+                try {
+                  await tools.session.create({ title: "No Agent" });
+                } catch (err) {
+                  primaryMissingErr = String(err?.message ?? err);
+                }
+                // Primary caller CAN create another primary-agent session (e.g. build -> build).
+                const peerPrimary = await tools.session.create({ agent: "build", parentID: null, title: "Peer Primary" });
+                // Spawn a general subagent (which has execute) to verify subagent-mode blocks creating primary but can still send({ to: "root" }).
+                const sub = await tools.session.send({
+                  create: { agent: "general", title: "Guard Probe Sub" },
+                  message: "QA_CASE=sub_guard_probe Run guardrail checks",
+                  delivery: "wake"
+                });
+                await tools.session.wait({ sessionID: sub.toSessionID });
+                const subSlice = await tools.session.read({ sessionID: sub.toSessionID, offset: -4, limit: 4, includeTools: true });
+                return {
+                  primaryMissingErr,
+                  peerPrimaryAgent: peerPrimary.agent,
+                  subToolTexts: subSlice.messages.flatMap((m) => m.blocks.map((b) => b.text))
+                };
+              `,
+            },
+          },
+        ],
+      },
+      { text: "GUARD_DRIVER_DONE" },
+    ])
+
+    await api(`/api/session/${guardRoot.id}/prompt`, "POST", { text: "QA_CASE=guard_driver Verify guardrails" })
+    await api(`/api/experimental/session/${guardRoot.id}/wait`, "POST")
+
+    const guardCaps = captures.filter((c) => c.messages.some((m) => messageText(m).includes("QA_CASE=guard_driver")))
+    const guardToolMsg = guardCaps.flatMap((c) => c.messages).find((m) => m.role === "tool")
+    const guardToolText = typeof guardToolMsg?.content === "string" ? guardToolMsg.content : JSON.stringify(guardToolMsg?.content ?? "")
+    const guardResult = JSON.parse(guardToolText)
+    assert.equal(guardResult.peerPrimaryAgent, "build", `primary should be able to create primary: ${guardToolText}`)
+    assert(guardResult.primaryMissingErr && guardResult.primaryMissingErr.includes("agent"), `missing agent on primary create must fail: ${guardToolText}`)
+    const subJoined = guardResult.subToolTexts.join("\n")
+    assert(subJoined.includes("create.agent: Missing key"), `missing agent on send({create}) must fail schema validation: ${subJoined}`)
+    assert(subJoined.includes("tools.session.create denied: caller general (mode=subagent)"), `subagent creating primary via create must be denied: ${subJoined}`)
+    assert(subJoined.includes("tools.session.send denied: caller general (mode=subagent)"), `subagent creating primary via send({create}) must be denied: ${subJoined}`)
+    assert(subJoined.includes(guardRoot.id), `subagent mesh send({ to: "root" }) must remain allowed: ${subJoined}`)
+    console.log("[pass] 10. explicit agent & create-only primary/all guard verified live (mesh send to root allowed)")
+
     console.log("\nALL E2E SERVER & CODEMODE CHECKS PASSED!")
   } finally {
     if (serverProc) {
