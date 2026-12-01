@@ -69,7 +69,12 @@ interface MockHarness {
   readonly interruptCalls: Array<{ sessionID: string; resume?: boolean }>
   readonly rpcHandlers: () => RpcHandlers<typeof SessionRpc>
   readonly fireHook: <K extends keyof SessionHooks>(name: K, payload: SessionHooks[K]) => Promise<void>
-  readonly invokeTool: (name: string, input: Record<string, unknown>, sessionID: string) => Promise<unknown>
+  readonly invokeTool: (
+    name: string,
+    input: Record<string, unknown>,
+    sessionID: string,
+    callerAgent?: string,
+  ) => Promise<unknown>
 }
 
 function makeSessionInfo(partial: {
@@ -424,10 +429,44 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
     },
   )
 
+  const defaultAgents = [
+    { id: "build", name: "Build", mode: "primary" as const, hidden: false },
+    { id: "meidocho", name: "Meidocho", mode: "primary" as const, hidden: false },
+    { id: "hybrid", name: "Hybrid", mode: "all" as const, hidden: false },
+    { id: "explore", name: "Explore", mode: "subagent" as const, hidden: false },
+    { id: "general", name: "General", mode: "subagent" as const, hidden: false },
+    { id: "oracle", name: "Oracle", mode: "subagent" as const, hidden: false },
+    { id: "title", name: "Title", mode: "primary" as const, hidden: true },
+  ]
+
+  const agentDomain: NonNullable<SessionServerContext["agent"]> = {
+    list: async () => ({
+      location: { directory: "/tmp/test-project" },
+      data: defaultAgents.map((a) => ({
+        ...a,
+        request: { settings: {}, headers: {}, body: {} },
+        permissions: [],
+      })),
+    }),
+    get: async ({ agentID }) => {
+      const found = defaultAgents.find((a) => a.id === agentID)
+      if (!found) throw new Error(`Agent not found: ${agentID}`)
+      return {
+        location: { directory: "/tmp/test-project" },
+        data: {
+          ...found,
+          request: { settings: {}, headers: {}, body: {} },
+          permissions: [],
+        },
+      }
+    },
+  }
+
   const ctx: SessionServerContext = {
     options,
     location,
     session: sessionDomain,
+    agent: agentDomain,
     tool: toolDomain,
     rpc: rpcDomain,
   }
@@ -453,10 +492,11 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
         await listener(payload)
       }
     },
-    invokeTool: async (name, input, sessionID) => {
+    invokeTool: async (name, input, sessionID, callerAgent) => {
       const tool = registeredTools.get(`session_${name}`)
       if (!tool) throw new Error(`Tool session_${name} not registered`)
-      return tool.execute(input, makeToolContext(sessionID))
+      const resolvedAgent = callerAgent ?? sessions.get(sessionID)?.agent ?? "build"
+      return tool.execute(input, makeToolContext(sessionID, resolvedAgent))
     },
   }
 }
@@ -1172,7 +1212,7 @@ describe("opencode-session server plugin", () => {
     await mock.invokeTool("send", { to: "ses_btw", message: "btw task", delivery: "wake" }, "ses_root")
     expectNoNativeReport()
 
-    // c) Reverse child -> root: the root has no parent to report to.
+    // c) Reverse child -> root: the root has no parent to report to (and mesh send to existing root remains allowed).
     await mock.invokeTool("send", { to: "root", message: "report up", delivery: "park" }, "ses_child")
     expectNoNativeReport()
 
@@ -1915,5 +1955,121 @@ describe("opencode-session server plugin", () => {
     )) as { output: { interrupted: boolean; interruptedSessionIDs: string[] } }
     expect(peerStopByRoot.output.interrupted).toBe(true)
     expect(peerStopByRoot.output.interruptedSessionIDs).toEqual(["ses_external_peer"])
+  })
+
+  test("create and inline send({ create }) require explicit agent and restrict creating primary agents to primary/all callers, while mesh send({ to }) stays open", async () => {
+    const mock = createMockHarness()
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root Meidocho", agent: "meidocho" }))
+    mock.sessions.set("ses_peer_primary", makeSessionInfo({ id: "ses_peer_primary", title: "Other Window", agent: "meidocho" }))
+    mock.sessions.set("ses_build", makeSessionInfo({ id: "ses_build", title: "Vanilla Build", agent: "build" }))
+    mock.sessions.set("ses_hybrid", makeSessionInfo({ id: "ses_hybrid", title: "All-Mode Agent", agent: "hybrid" }))
+    mock.sessions.set(
+      "ses_general",
+      makeSessionInfo({ id: "ses_general", parentID: "ses_root", title: "General Worker", agent: "general" }),
+    )
+    mock.sessions.set(
+      "ses_explore",
+      makeSessionInfo({ id: "ses_explore", parentID: "ses_root", title: "Explore Worker", agent: "explore" }),
+    )
+    for (const id of [
+      "ses_root",
+      "ses_peer_primary",
+      "ses_build",
+      "ses_hybrid",
+      "ses_general",
+      "ses_explore",
+    ]) {
+      mock.contexts.set(id, [{ type: "user", id: `m_${id}`, time: { created: 1000 }, text: "hi" }])
+    }
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    const expectRejected = async (
+      tool: "create" | "send",
+      input: Record<string, unknown>,
+      callerID: string,
+      snippet: string,
+    ) => {
+      let caught: unknown
+      try {
+        await mock.invokeTool(tool, input, callerID)
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain(snippet)
+    }
+
+    // 1. Missing, blank, unknown, or hidden agent must be rejected on both create and send({ create })
+    await expectRejected("create", { title: "No Agent" }, "ses_root", "requires an explicit non-empty `agent`")
+    await expectRejected("create", { agent: "   ", title: "Blank Agent" }, "ses_root", "requires an explicit non-empty `agent`")
+    await expectRejected(
+      "send",
+      { create: { title: "No Agent Inline" }, message: "run" },
+      "ses_general",
+      "requires an explicit non-empty `agent`",
+    )
+    await expectRejected("create", { agent: "does-not-exist" }, "ses_root", 'rejected unknown agent "does-not-exist"')
+    await expectRejected("create", { agent: "title" }, "ses_root", 'cannot spawn hidden internal agent "title"')
+
+    // 2. Subagent caller (general, mode=subagent) cannot CREATE primary-agent sessions via create or send({ create })
+    await expectRejected(
+      "create",
+      { agent: "meidocho", title: "Unauthorized Primary" },
+      "ses_general",
+      'only agents with mode "primary" or "all" may create primary-agent sessions',
+    )
+    await expectRejected(
+      "send",
+      { create: { agent: "build", title: "Unauthorized Build" }, message: "hi" },
+      "ses_general",
+      'only agents with mode "primary" or "all" may create primary-agent sessions',
+    )
+
+    // 3. Mesh send({ to }) from a subagent to an existing primary session (e.g. root) remains allowed
+    const subToRoot = (await mock.invokeTool(
+      "send",
+      { to: "root", message: "intermediate update to root", delivery: "park" },
+      "ses_general",
+    )) as { output: { toSessionID: string } }
+    expect(subToRoot.output.toSessionID).toBe("ses_root")
+
+    // Subagent CAN spawn/message another subagent, and omitting model leaves session.model unset so core uses that agent's default model
+    const subToSub = (await mock.invokeTool(
+      "send",
+      { create: { agent: "explore", title: "Sub Explore" }, message: "scan files", delivery: "wake" },
+      "ses_general",
+    )) as { output: { toSessionID: string } }
+    const createdSub = mock.sessions.get(subToSub.output.toSessionID)
+    expect(createdSub?.agent).toBe("explore")
+    expect(createdSub?.model).toBeUndefined()
+
+    await mock.invokeTool(
+      "send",
+      { to: "ses_explore", message: "sync note", delivery: "park" },
+      "ses_general",
+    )
+
+    // 4. Primary callers (meidocho, vanilla build) and mode="all" callers CAN create primary-agent sessions
+    const meidochoSpawnPrimary = (await mock.invokeTool(
+      "create",
+      { agent: "meidocho", parentID: null, title: "Second Meidocho" },
+      "ses_root",
+    )) as { output: { agent: string } }
+    expect(meidochoSpawnPrimary.output.agent).toBe("meidocho")
+
+    const buildSpawnPrimary = (await mock.invokeTool(
+      "send",
+      { create: { agent: "build", parentID: null, title: "Second Build" }, message: "work", delivery: "wake" },
+      "ses_build",
+    )) as { output: { toSessionID: string } }
+    expect(mock.sessions.get(buildSpawnPrimary.output.toSessionID)?.agent).toBe("build")
+
+    const hybridSpawnPrimary = (await mock.invokeTool(
+      "create",
+      { agent: "meidocho", parentID: null, title: "Hybrid Spawns Primary" },
+      "ses_hybrid",
+    )) as { output: { agent: string } }
+    expect(hybridSpawnPrimary.output.agent).toBe("meidocho")
   })
 })

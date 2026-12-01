@@ -10,7 +10,9 @@ export interface SessionServerDeps {
   readonly reader?: SqliteSessionReader
 }
 
-export type SessionServerContext = Pick<Plugin.Context, "options" | "location" | "session" | "tool" | "rpc">
+export type SessionServerContext = Pick<Plugin.Context, "options" | "location" | "session" | "tool" | "rpc"> & {
+  readonly agent?: Pick<Plugin.Context["agent"], "list" | "get">
+}
 
 export async function createSessionServer(
   ctx: SessionServerContext,
@@ -75,6 +77,7 @@ export async function createSessionServer(
         await registerSessionTools({
           tool: ctx.tool,
           session: ctx.session,
+          agent: ctx.agent,
           location: ctx.location,
           config,
           hub,

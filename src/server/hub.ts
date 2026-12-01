@@ -809,7 +809,7 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
         text: [
           "<o3p-session-os>",
           "Code Mode `tools.session.*` manages child, aside, and peer sessions in one JS `execute` call.",
-          "- Discover nodes with `tools.session.peers({})`; `tools.session.create(...)` stages an ID in memory (materialized only on first `send`), or pass `create: { agent, title }` directly to `send`.",
+          "- Discover nodes with `tools.session.peers({})`; `tools.session.create({ agent, title, ... })` stages an ID in memory (materialized only on first `send`), or pass `create: { agent, title }` directly to `send` (`agent` is required; omitting `model` uses that agent's configured default model; only `primary`/`all` agents may create a `primary`-agent session).",
           "- `tools.session.send({ to, create, message, delivery })`: `wake` triggers/steers a turn immediately (auto-downgrades to `park` past hop limit); `park` queues silently for next turn.",
           "- `tools.session.interrupt({ target, cascade, resume, allowPeer })` stops a running session (and its descendant subtree by default): root may interrupt its whole session tree (`/btw`, `/sub`, descendants, and detached sessions spawned from it) plus external peers only when `allowPeer: true`; child/aside sessions may ONLY interrupt their own descendants or detached sessions they spawned.",
           "- Direct child sessions (`parentID === self`: the default for `create`, and `/sub` relative to root; excluding `ses_aut_*` automation runs) auto-report their final assistant reply to `parentID` and wake it when a turn finishes — no `watch` or manual child `send` needed; `watch` on a direct child is a safe no-op returning `coveredByNativeReport: true`.",

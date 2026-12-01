@@ -16,6 +16,7 @@ import type { SessionMessenger } from "./messenger.ts"
 export interface RegisterSessionToolsOptions {
   readonly tool: Plugin.Context["tool"]
   readonly session: Plugin.Context["session"]
+  readonly agent?: Pick<Plugin.Context["agent"], "list" | "get">
   readonly location: Location.Info
   readonly config: PluginConfig
   readonly hub: SessionHub
@@ -67,7 +68,7 @@ const PeersOutputSchema = Schema.Struct({
 })
 
 const InlineCreateSpecSchema = Schema.Struct({
-  agent: Schema.optional(Schema.String),
+  agent: Schema.String,
   model: Schema.optional(ModelRefSchema),
   title: Schema.optional(Schema.String),
   parentID: Schema.optional(Schema.NullOr(Schema.String)),
@@ -145,7 +146,7 @@ const ReadOutputSchema = Schema.Struct({
 })
 
 const CreateInputSchema = Schema.Struct({
-  agent: Schema.optional(Schema.String),
+  agent: Schema.String,
   model: Schema.optional(ModelRefSchema),
   title: Schema.optional(Schema.String),
   parentID: Schema.optional(Schema.NullOr(Schema.String)),
@@ -319,7 +320,80 @@ const WaitOutputSchema = Schema.Struct({
 })
 
 export async function registerSessionTools(options: RegisterSessionToolsOptions): Promise<Registration> {
-  const { tool: toolDomain, session: sessionApi, location, config, hub, messenger, getReader } = options
+  const { tool: toolDomain, session: sessionApi, agent: agentApi, location, config, hub, messenger, getReader } =
+    options
+
+  const canSpawnPrimaryAgent = (mode: string | undefined): boolean => mode === "primary" || mode === "all"
+
+  const lookupAgent = async (agentID: string) => {
+    if (!agentApi) return null
+    const res = await agentApi.get({ agentID }).catch(() => null)
+    return res?.data ?? null
+  }
+
+  const listAgents = async () => {
+    if (!agentApi) return []
+    const res = await agentApi.list().catch(() => null)
+    return res?.data ?? []
+  }
+
+  const resolveCallerAgentInfo = async (callerAgentID: string | undefined, callerSessionID: string) => {
+    if (!agentApi) return null
+    const id = callerAgentID?.trim()
+    if (id) {
+      const direct = await lookupAgent(id)
+      if (direct) return direct
+    }
+    const callerSession = await sessionApi.get({ sessionID: callerSessionID }).catch(() => null)
+    const sessionAgentID = callerSession?.agent?.trim()
+    if (sessionAgentID) {
+      const fromSession = await lookupAgent(sessionAgentID)
+      if (fromSession) return fromSession
+    }
+    // Session.agent === undefined falls back to OpenCode's default primary agent.
+    const all = await listAgents()
+    return all.find((item) => item.mode !== "subagent" && !item.hidden) ?? null
+  }
+
+  const validateRequestedAgent = async (
+    rawAgent: string | undefined,
+    callerAgentID: string | undefined,
+    callerSessionID: string,
+    action: "create" | "send",
+  ): Promise<string> => {
+    const trimmed = typeof rawAgent === "string" ? rawAgent.trim() : ""
+    if (trimmed.length === 0) {
+      throw new Error(
+        `tools.session.${action} requires an explicit non-empty \`agent\` (e.g. "explore", "general", "oracle")`,
+      )
+    }
+    if (!agentApi) return trimmed
+
+    const targetInfo = await lookupAgent(trimmed)
+    if (!targetInfo) {
+      const all = await listAgents()
+      const available = all
+        .filter((item) => !item.hidden)
+        .map((item) => item.id)
+        .join(", ")
+      throw new Error(
+        `tools.session.${action} rejected unknown agent "${trimmed}"${available ? ` (available: ${available})` : ""}`,
+      )
+    }
+    if (targetInfo.hidden) {
+      throw new Error(`tools.session.${action} cannot spawn hidden internal agent "${trimmed}"`)
+    }
+    if (targetInfo.mode === "primary") {
+      const callerInfo = await resolveCallerAgentInfo(callerAgentID, callerSessionID)
+      if (!callerInfo || !canSpawnPrimaryAgent(callerInfo.mode)) {
+        const callerLabel = callerInfo ? `${callerInfo.id} (mode=${callerInfo.mode})` : (callerAgentID ?? "unknown")
+        throw new Error(
+          `tools.session.${action} denied: caller ${callerLabel} cannot create primary agent "${targetInfo.id}"; only agents with mode "primary" or "all" may create primary-agent sessions`,
+        )
+      }
+    }
+    return targetInfo.id
+  }
 
   return toolDomain.transform((editor) => {
     if (config.replaceNativeSubagentTool) {
@@ -465,7 +539,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "send",
       description:
-        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
+        "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. When using `create`, `create.agent` is required, omitting `create.model` uses that agent's configured default model, and only callers with mode `primary` or `all` may create a `primary`-agent session. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
       input: SendInputSchema,
       output: SendOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
@@ -474,11 +548,12 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         if (input.to !== undefined && input.to.trim().length > 0) {
           toSessionID = await hub.resolveTargetSessionID(context.sessionID, input.to)
         } else if (input.create !== undefined) {
+          const agent = await validateRequestedAgent(input.create.agent, context.agent, context.sessionID, "send")
           const parentID = input.create.parentID === undefined ? context.sessionID : input.create.parentID
           const staged = hub.stageSession({
             parentID,
             spawnedBy: context.sessionID,
-            agent: input.create.agent ?? null,
+            agent,
             model: input.create.model ?? null,
             title: input.create.title ?? null,
             readonly: input.create.readonly === true,
@@ -526,17 +601,18 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "create",
       description:
-        "Stage a new session ID in memory (materialized into the session store only upon its first tools.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately).",
+        "Stage a new session ID in memory (materialized into the session store only upon its first tools.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately). Requires an explicit `agent`; omit `model` to use that agent's configured default model. Only callers with mode `primary` or `all` may create a `primary`-agent session.",
       input: CreateInputSchema,
       output: CreateOutputSchema,
       options: { namespace: "session", codemode: true, pinned: true },
       execute: async (input, context) => {
+        const agent = await validateRequestedAgent(input.agent, context.agent, context.sessionID, "create")
         const parentID = input.parentID === undefined ? context.sessionID : input.parentID
         if (input.immediate !== true) {
           const staged = hub.stageSession({
             parentID,
             spawnedBy: context.sessionID,
-            agent: input.agent ?? null,
+            agent,
             model: input.model ?? null,
             title: input.title ?? null,
             readonly: input.readonly === true,
@@ -557,7 +633,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
 
         const created = await sessionApi.create({
           parentID,
-          agent: input.agent ?? null,
+          agent,
           model: input.model ?? null,
           title: input.title ?? null,
           metadata: {
