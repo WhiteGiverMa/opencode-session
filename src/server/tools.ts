@@ -428,7 +428,8 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
 
     if (!callerIsPrimaryOrAll && callerInfo) {
       const allowedTargets = config.subagentCreateAllowlist[callerInfo.id] ?? []
-      if (!allowedTargets.includes(targetInfo.id)) {
+      const allowsAllSubagents = allowedTargets.includes("*")
+      if (!allowsAllSubagents && !allowedTargets.includes(targetInfo.id)) {
         const allowNote =
           allowedTargets.length > 0
             ? `allowed targets for "${callerInfo.id}": ${allowedTargets.join(", ")}`

@@ -2198,4 +2198,79 @@ describe("opencode-session server plugin", () => {
     expect(s3.output.sessionID).toBeTruthy()
     expect(s1.output.sessionID).toBeTruthy()
   })
+
+  test("subagentCreateAllowlist wildcard '*' allows spawning any non-primary visible agent while still blocking primary and hidden", async () => {
+    const mock = createMockHarness({
+      subagentCreateAllowlist: {
+        general: ["*"],
+      },
+    })
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root", agent: "meidocho" }))
+    mock.sessions.set(
+      "ses_general",
+      makeSessionInfo({ id: "ses_general", parentID: "ses_root", title: "Worker", agent: "general" }),
+    )
+    mock.sessions.set(
+      "ses_explore",
+      makeSessionInfo({ id: "ses_explore", parentID: "ses_root", title: "Scout", agent: "explore" }),
+    )
+
+    await createSessionServer(mock.ctx, { reader: createMockReader() })
+
+    // general with ["*"] can create explore, oracle, general, and mode="all" hybrid
+    for (const target of ["explore", "oracle", "general", "hybrid"]) {
+      const created = (await mock.invokeTool(
+        "create",
+        { agent: target, title: `Wildcard ${target}` },
+        "ses_general",
+      )) as { output: { agent: string } }
+      expect(created.output.agent).toBe(target)
+    }
+
+    // Still cannot create primary or hidden internal agents
+    for (const [target, snippet] of [
+      ["meidocho", 'only agents with mode "primary" or "all" may create primary-agent sessions'],
+      ["build", 'only agents with mode "primary" or "all" may create primary-agent sessions'],
+      ["title", 'cannot spawn hidden internal agent "title"'],
+    ] as const) {
+      let caught: unknown
+      try {
+        await mock.invokeTool("create", { agent: target, title: `Blocked ${target}` }, "ses_general")
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain(snippet)
+    }
+
+    // Context guidance lists all non-primary visible agents for general, and still excludes primary/hidden
+    const generalCtx: SessionHooks["context"] = {
+      sessionID: asSessionID("ses_general"),
+      agent: asAgentID("general"),
+      model: asModelRef("openai", "gpt-5"),
+      system: [],
+      messages: [],
+      options: {},
+      tools: { execute: { description: "code mode", input: {} } },
+    }
+    await mock.fireHook("context", generalCtx)
+    const generalSys = generalCtx.system.map((p) => p.text).join("\n")
+    expect(generalSys).toContain("`explore` (subagent)")
+    expect(generalSys).toContain("`general` (subagent)")
+    expect(generalSys).toContain("`oracle` (subagent)")
+    expect(generalSys).toContain("`hybrid` (all)")
+    expect(generalSys).not.toContain("`meidocho` (primary)")
+    expect(generalSys).not.toContain("`build` (primary)")
+    expect(generalSys).not.toContain("`title`")
+
+    // Unlisted subagent remains blocked
+    let exploreErr: unknown
+    try {
+      await mock.invokeTool("create", { agent: "explore", title: "Blocked" }, "ses_explore")
+    } catch (err) {
+      exploreErr = err
+    }
+    expect(exploreErr).toBeInstanceOf(Error)
+    expect((exploreErr as Error).message).toContain('agent "explore" is not allowed to create child sessions')
+  })
 })

@@ -819,7 +819,10 @@ export function createSessionHub(host: SessionHubHost): SessionHub {
           allowed = visible
         } else {
           const allowlist = host.config.subagentCreateAllowlist[caller.id] ?? []
-          allowed = visible.filter((item) => item.mode !== "primary" && allowlist.includes(item.id))
+          const allowsAllSubagents = allowlist.includes("*")
+          allowed = visible.filter(
+            (item) => item.mode !== "primary" && (allowsAllSubagents || allowlist.includes(item.id)),
+          )
         }
         if (allowed.length > 0) {
           creatableSummary = ` Available \`agent\` values for \`create\`: ${allowed.map((item) => `\`${item.id}\` (${item.mode})`).join(", ")}.`
