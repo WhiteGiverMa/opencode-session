@@ -35,7 +35,7 @@ OpenCode v2 的统一会话协同插件（`o3p.session`）：把 `/btw` 升级�
 - `peers`：发现当前整棵会话树（根会话、子孙、`/btw`、`/sub`）及同项目外部活跃顶层会话，返回稳定别名与运行状态。
 - `create`：惰性预铸合法 `ses_...` ID（首次 `send` 才落库，传 `immediate: true` 可立即持久化空会话）。
   - 必须显式指定非空 `agent`（`<o3p-session-os>` 会按当前代理角色自动列出可创建的 `agent` 名单，并拒绝未知或隐藏内部代理）；省略 `model` 时使用该 `agent` 在配置中设置的默认模型。
-  - 创建门禁与树级配额：仅 `mode` 为 `primary` 或 `all` 的代理可创建 `primary` 代理会话；`subagent` 代理的创建受 `subagentCreateAllowlist` 白名单约束（默认仅 `general` 可无限次派生 `explore`，其他 `subagent` 不允许再创建），并受整棵根会话树的 `maxTreeSessions`（默认 `10`）总数约束。
+  - 创建门禁与树级配额：仅 `mode` 为 `primary` 或 `all` 的代理可创建 `primary` 代理会话；`subagent` 代理的创建受 `subagentCreateAllowlist` 白名单约束（默认仅 `general` 可无限次派生 `explore`，目标支持通配符 `"*"` 以放行全部可见非 `primary` 代理，其他 `subagent` 不允许再创建），并受整棵根会话树的 `maxTreeSessions`（默认 `10`）总数约束。
 - `send`：向已有/预铸会话全树网状发信（`to`），或一步创建并发送（`create: { agent, title, ... }`，共享 `create` 的必填 `agent`、白名单与树级上限）。
   - 零隐式上下文泄漏：仅发送显式 `message` 文本，接收方按需用 `read` 拉取记录。
   - 原生回报语义：直属子会话（`parentID === 当前会话`，含 `create` 默认与 `/sub`）结束轮次会自动向父会话回报最终回复并唤醒，无需重复 `send` 或 `watch`；独立会话（`parentID: null`）、`/btw` 分身、平级会话与 `ses_aut_*` 自动化子会话不会自动回报给发送方。
@@ -96,7 +96,7 @@ bun run build
 | `enabled` | `true` | 是否启用本插件 |
 | `maxWakeHops` | `3` | 模型间连续自动 `wake` 唤醒的最大跳数，超限自动降级为 `park` 进收件箱（人类发言重置为 `0`） |
 | `maxTreeSessions` | `10` | 单棵根会话树下允许同时存在的未归档子会话总数上限（含已落库与预铸 ID；`0` 表示不限制） |
-| `subagentCreateAllowlist` | `{ "general": ["explore"] }` | `subagent` 代理允许通过 `session.create` / `send({ create })` 派生的目标代理白名单（未列出的 `subagent` 禁止创建） |
+| `subagentCreateAllowlist` | `{ "general": ["explore"] }` | `subagent` 代理允许通过 `session.create` / `send({ create })` 派生的目标代理白名单；目标数组支持 `"*"` 匹配全部可见非 `primary` 代理（未列出的 `subagent` 禁止创建） |
 | `btwReadonlyByDefault` | `true` | `/btw` 分身创建时是否默认启用只读锁（锁写文件工具，保留 `shell`） |
 | `readonlyBlockedTools` | `["write", "edit", "lsp_rename", ...]` | 只读锁激活时从模型上下文移除的工具名列表 |
 | `enableSessionTools` | `true` | 是否注册 Code Mode `tools.session.*` 命名空间工具 |

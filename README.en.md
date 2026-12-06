@@ -35,7 +35,7 @@ Core primitives use `pinned: true` so their TypeScript signatures appear inline 
 - `peers`: Discover the full current session tree (root, descendants, `/btw`, `/sub`) and active top-level peers in the project with stable aliases and live status.
 - `create`: Stages a valid `ses_...` ID in memory and materializes into the store only upon its first `send` (pass `immediate: true` to persist empty immediately).
   - Requires an explicit non-empty `agent` (`<o3p-session-os>` advertises creatable agent IDs for the current caller and rejects unknown or hidden internal agents); omitting `model` uses that agent's configured default model.
-  - Creation gate & tree budget: only callers whose agent mode is `primary` or `all` may create a `primary`-agent session; `subagent` callers follow `subagentCreateAllowlist` (default: `general` may spawn `explore` without per-caller count limits, while other subagents cannot create), bounded by the tree-wide `maxTreeSessions` cap (default `10`).
+  - Creation gate & tree budget: only callers whose agent mode is `primary` or `all` may create a `primary`-agent session; `subagent` callers follow `subagentCreateAllowlist` (default: `general` may spawn `explore` without per-caller count limits; target arrays also accept `"*"` to allow all visible non-`primary` agents, while unlisted subagents cannot create), bounded by the tree-wide `maxTreeSessions` cap (default `10`).
 - `send`: Mesh-messages any existing/staged session (`to`), or spawns inline (`create: { agent, title, ... }`, enforcing the same explicit `agent`, allowlist, and tree cap rules).
   - Zero implicit context leakage: transmits only the explicit `message` string; recipients pull transcripts on demand via `read`.
   - Native reporting semantics: direct children (`parentID === currentSession`, including `create` defaults and `/sub`) auto-report their final reply to the parent and wake it at turn end, so neither `watch` nor a manual child `send` is needed; detached sessions (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not auto-report to the sender.
@@ -93,7 +93,7 @@ Disable the built-in modal `/btw` plugin once via `/plugins` -> `Ctrl+A` -> togg
 | `enabled` | `true` | Enable or disable this plugin |
 | `maxWakeHops` | `3` | Maximum consecutive automatic `wake` hops before downgrading to `park` (reset to `0` on human prompt) |
 | `maxTreeSessions` | `10` | Maximum non-archived child/staged sessions allowed under one root tree (`0` = unlimited) |
-| `subagentCreateAllowlist` | `{ "general": ["explore"] }` | Per-subagent allowlist of target agents permitted in `session.create` / `send({ create })` (unlisted subagents cannot create) |
+| `subagentCreateAllowlist` | `{ "general": ["explore"] }` | Per-subagent allowlist of target agents permitted in `session.create` / `send({ create })`; target arrays accept `"*"` to match all visible non-`primary` agents (unlisted subagents cannot create) |
 | `btwReadonlyByDefault` | `true` | Lock workspace write tools on newly created `/btw` asides while keeping `shell` |
 | `readonlyBlockedTools` | `["write", "edit", "lsp_rename", ...]` | Tools stripped from model context while the read-only lock is active |
 | `enableSessionTools` | `true` | Register the Code Mode `tools.session.*` namespace |
