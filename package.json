@@ -1,7 +1,7 @@
 {
   "name": "opencode-session",
   "version": "0.1.0",
-  "description": "Unified session operating system for OpenCode v2: forked /btw asides, subagent micromanagement split-pane TUI, and Code Mode inter-session pager & transcript reader",
+  "description": "Native tools.opencode.session.* enhancer and TUI session workspace for OpenCode v2: forked /btw asides, split-pane subagent console, and extended Code Mode inter-session orchestration & transcript slicing",
   "author": "WhiteGiverMa",
   "repository": {
     "type": "git",
