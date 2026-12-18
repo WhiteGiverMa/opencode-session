@@ -5,6 +5,7 @@ import {
   AsideKind,
   DeliveryMode,
   META_KEY_SPAWNED_BY,
+  type ModelRefInfo,
   ModelRefSchema,
   O3pSessionMetaSchema,
   type PluginConfig,
@@ -67,9 +68,42 @@ const PeersOutputSchema = Schema.Struct({
   peers: Schema.Array(PeerItemSchema),
 })
 
+export const SESSION_NAMESPACE = "opencode.session"
+export const NATIVE_PROMPT_TOOL_ID = "opencode_session_prompt"
+
+const ModelInputSchema = Schema.Union([ModelRefSchema, Schema.String])
+type ModelInput = typeof ModelInputSchema.Type
+
+function parseModelInput(raw: ModelInput | undefined): ModelRefInfo | null {
+  if (raw === undefined) return null
+  if (typeof raw !== "string") return raw
+  const trimmed = raw.trim()
+  const slash = trimmed.indexOf("/")
+  if (slash <= 0 || slash === trimmed.length - 1) {
+    throw new Error(
+      `Invalid model reference "${raw}": expected "providerID/modelID", "providerID/modelID#variant", or { providerID, id, variant? }`,
+    )
+  }
+  const providerID = trimmed.slice(0, slash).trim()
+  const rest = trimmed.slice(slash + 1).trim()
+  const hash = rest.indexOf("#")
+  const id = (hash === -1 ? rest : rest.slice(0, hash)).trim()
+  const variant = hash === -1 ? undefined : rest.slice(hash + 1).trim()
+  if (!providerID || !id) {
+    throw new Error(
+      `Invalid model reference "${raw}": expected "providerID/modelID", "providerID/modelID#variant", or { providerID, id, variant? }`,
+    )
+  }
+  return {
+    providerID,
+    id,
+    ...(variant ? { variant } : {}),
+  }
+}
+
 const InlineCreateSpecSchema = Schema.Struct({
   agent: Schema.String,
-  model: Schema.optional(ModelRefSchema),
+  model: Schema.optional(ModelInputSchema),
   title: Schema.optional(Schema.String),
   parentID: Schema.optional(Schema.NullOr(Schema.String)),
   readonly: Schema.optional(Schema.Boolean),
@@ -147,11 +181,12 @@ const ReadOutputSchema = Schema.Struct({
 
 const CreateInputSchema = Schema.Struct({
   agent: Schema.String,
-  model: Schema.optional(ModelRefSchema),
+  model: Schema.optional(ModelInputSchema),
   title: Schema.optional(Schema.String),
   parentID: Schema.optional(Schema.NullOr(Schema.String)),
   readonly: Schema.optional(Schema.Boolean),
   immediate: Schema.optional(Schema.Boolean),
+  prompt: Schema.optional(Schema.String),
 })
 
 const CreateOutputSchema = Schema.Struct({
@@ -179,7 +214,8 @@ const WatchOutputSchema = Schema.Struct({
 })
 
 const InterruptInputSchema = Schema.Struct({
-  target: Schema.String,
+  target: Schema.optional(Schema.String),
+  sessionID: Schema.optional(Schema.String),
   cascade: Schema.optional(Schema.Boolean),
   resume: Schema.optional(Schema.Boolean),
   allowPeer: Schema.optional(Schema.Boolean),
@@ -382,7 +418,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     }
     if (counted.size >= cap) {
       throw new Error(
-        `tools.session.${action} denied: session tree ${rootSessionID} reached maxTreeSessions limit (${counted.size}/${cap}); reuse an existing session or discard unused staged sessions`,
+        `tools.opencode.session.${action} denied: session tree ${rootSessionID} reached maxTreeSessions limit (${counted.size}/${cap}); reuse an existing session or discard unused staged sessions`,
       )
     }
   }
@@ -396,7 +432,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     const trimmed = typeof rawAgent === "string" ? rawAgent.trim() : ""
     if (trimmed.length === 0) {
       throw new Error(
-        `tools.session.${action} requires an explicit non-empty \`agent\` (e.g. "explore", "general", "oracle")`,
+        `tools.opencode.session.${action} requires an explicit non-empty \`agent\` (e.g. "explore", "general", "oracle")`,
       )
     }
     if (!agentApi) return trimmed
@@ -409,11 +445,11 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         .map((item) => item.id)
         .join(", ")
       throw new Error(
-        `tools.session.${action} rejected unknown agent "${trimmed}"${available ? ` (available: ${available})` : ""}`,
+        `tools.opencode.session.${action} rejected unknown agent "${trimmed}"${available ? ` (available: ${available})` : ""}`,
       )
     }
     if (targetInfo.hidden) {
-      throw new Error(`tools.session.${action} cannot spawn hidden internal agent "${trimmed}"`)
+      throw new Error(`tools.opencode.session.${action} cannot spawn hidden internal agent "${trimmed}"`)
     }
 
     const callerInfo = await resolveCallerAgentInfo(callerAgentID, callerSessionID)
@@ -422,7 +458,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     if (targetInfo.mode === "primary" && !callerIsPrimaryOrAll) {
       const callerLabel = callerInfo ? `${callerInfo.id} (mode=${callerInfo.mode})` : (callerAgentID ?? "unknown")
       throw new Error(
-        `tools.session.${action} denied: caller ${callerLabel} cannot create primary agent "${targetInfo.id}"; only agents with mode "primary" or "all" may create primary-agent sessions`,
+        `tools.opencode.session.${action} denied: caller ${callerLabel} cannot create primary agent "${targetInfo.id}"; only agents with mode "primary" or "all" may create primary-agent sessions`,
       )
     }
 
@@ -435,7 +471,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             ? `allowed targets for "${callerInfo.id}": ${allowedTargets.join(", ")}`
             : `agent "${callerInfo.id}" is not allowed to create child sessions`
         throw new Error(
-          `tools.session.${action} denied: subagent ${callerInfo.id} cannot create "${targetInfo.id}" (${allowNote})`,
+          `tools.opencode.session.${action} denied: subagent ${callerInfo.id} cannot create "${targetInfo.id}" (${allowNote})`,
         )
       }
     }
@@ -452,8 +488,14 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
       return
     }
 
+    // Converge onto OpenCode's native `opencode.session` namespace:
+    // - `create`, `interrupt`, `read`, `search` override native `opencode_session_*` tools with our extended versions.
+    // - `opencode_session_prompt` is removed so `opencode.session.send` is the single messaging primitive (with hop cap & park).
+    // - Native `opencode.session.rename` and `opencode.session.move` remain untouched.
+    editor.remove(NATIVE_PROMPT_TOOL_ID)
+
     editor.namespace({
-      name: "session",
+      name: SESSION_NAMESPACE,
       description: "Inter-session pager, child/aside lifecycle, and transcript inspection OS",
     })
 
@@ -465,7 +507,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Discover communicable sessions: full current session tree (root, descendants, /btw and /sub asides) plus active top-level sessions in the same project, with stable aliases and live status.",
       input: PeersInputSchema,
       output: PeersOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
         const current = await sessionApi.get({ sessionID: context.sessionID })
         const rootSessionID = await hub.resolveRootSessionID(current)
@@ -590,7 +632,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Send a one-way message envelope to an existing/staged session (`to`: sessionID or alias) or spawn on the fly (`create`: { agent, title, ... }), with delivery 'wake' (default) or 'park'. When using `create`, `create.agent` is required (see `<o3p-session-os>` for creatable agent IDs; omit `create.model` to use that agent's configured default model), primary-agent creation is restricted to `primary`/`all` callers, and subagent creation follows `subagentCreateAllowlist` (default: `general` -> `explore`) plus the tree-wide `maxTreeSessions` cap. Avoid repeated `read`/`send` progress nags while a target is running unless delivering concrete new instructions. Direct children (`parentID === currentSession`, the default for `create`) auto-report their final assistant reply to the current session when a turn finishes; targets with another parent, detached (`parentID: null`), `/btw` forks, peers, and `ses_aut_*` automation runs do not report to the current session. Transmits ONLY the explicit message string.",
       input: SendInputSchema,
       output: SendOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
         let toSessionID: string
         if (input.to !== undefined && input.to.trim().length > 0) {
@@ -603,13 +645,13 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             parentID,
             spawnedBy: context.sessionID,
             agent,
-            model: input.create.model ?? null,
+            model: parseModelInput(input.create.model),
             title: input.create.title ?? null,
             readonly: input.create.readonly === true,
           })
           toSessionID = staged.sessionID
         } else {
-          throw new Error("tools.session.send requires either `to` (target sessionID/alias) or `create` (new session spec)")
+          throw new Error("tools.opencode.session.send requires either `to` (target sessionID/alias) or `create` (new session spec)")
         }
         const result = await messenger.deliverSessionMessage({
           fromSessionID: context.sessionID,
@@ -632,7 +674,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Read messages from a session transcript by 1-based positive or negative message index slice (like file read). Omitting `offset` anchors to the tail (`limit > 0` returns the newest `limit` messages chronologically, default 20; `limit < 0` returns newest-first). Tool calls and reasoning blocks are omitted unless includeTools/includeReasoning are true.",
       input: ReadInputSchema,
       output: ReadOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
         const sessionID = await hub.resolveTargetSessionID(context.sessionID, input.sessionID)
         const reader = await getReader()
@@ -650,20 +692,61 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "create",
       description:
-        "Stage a new session ID in memory (materialized into the session store only upon its first tools.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately). Requires an explicit `agent` (see `<o3p-session-os>` for creatable agent IDs; omit `model` to use that agent's configured default model, or inspect `tools.opencode.models({})` for overrides). Only `primary`/`all` callers may create a `primary`-agent session; subagent callers follow `subagentCreateAllowlist` (default: `general` -> `explore`), bounded by the tree-wide `maxTreeSessions` cap.",
+        "Stage a new session ID in memory (materialized into the session store only upon its first tools.opencode.session.send, matching TUI new-session behavior; pass immediate=true to persist empty immediately). Requires an explicit `agent` (see `<o3p-session-os>` for creatable agent IDs; omit `model` to use that agent's configured default model, or inspect `tools.opencode.models({})` for overrides). Only `primary`/`all` callers may create a `primary`-agent session; subagent callers follow `subagentCreateAllowlist` (default: `general` -> `explore`), bounded by the tree-wide `maxTreeSessions` cap.",
       input: CreateInputSchema,
       output: CreateOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
         const agent = await validateRequestedAgent(input.agent, context.agent, context.sessionID, "create")
         await assertTreeSessionBudget(context.sessionID, "create")
         const parentID = input.parentID === undefined ? context.sessionID : input.parentID
+        const model = parseModelInput(input.model)
+        const initialPrompt = input.prompt !== undefined && input.prompt.trim().length > 0 ? input.prompt : undefined
+
+        if (initialPrompt !== undefined) {
+          const staged = hub.stageSession({
+            parentID,
+            spawnedBy: context.sessionID,
+            agent,
+            model,
+            title: input.title ?? null,
+            readonly: input.readonly === true,
+          })
+          const delivered = await messenger.deliverSessionMessage({
+            fromSessionID: context.sessionID,
+            toSessionID: staged.sessionID,
+            message: initialPrompt,
+            delivery: "wake",
+          })
+          const materialized = await sessionApi.get({ sessionID: staged.sessionID }).catch(() => null)
+          return {
+            output: {
+              sessionID: staged.sessionID,
+              parentID: materialized?.parentID ?? staged.parentID,
+              title: materialized?.title ?? staged.title ?? staged.sessionID,
+              agent: materialized?.agent ?? staged.agent,
+              model: materialized?.model
+                ? {
+                    providerID: materialized.model.providerID,
+                    id: materialized.model.id,
+                    ...(materialized.model.variant !== undefined ? { variant: materialized.model.variant } : {}),
+                  }
+                : staged.model,
+              readonly: staged.readonly,
+              staged: false,
+            },
+            content: delivered.downgradedToPark
+              ? `Created session ${staged.sessionID}${staged.agent ? ` (agent=${staged.agent})` : ""} and delivered initial prompt (downgraded to park: ${delivered.reason}).`
+              : `Created session ${staged.sessionID}${staged.agent ? ` (agent=${staged.agent})` : ""} and delivered initial prompt (${delivered.effectiveDelivery} via ${delivered.method}, hop ${delivered.hop}/${delivered.maxWakeHops}).`,
+          }
+        }
+
         if (input.immediate !== true) {
           const staged = hub.stageSession({
             parentID,
             spawnedBy: context.sessionID,
             agent,
-            model: input.model ?? null,
+            model,
             title: input.title ?? null,
             readonly: input.readonly === true,
           })
@@ -684,7 +767,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         const created = await sessionApi.create({
           parentID,
           agent,
-          model: input.model ?? null,
+          model,
           title: input.title ?? null,
           metadata: {
             [META_KEY_SPAWNED_BY]: context.sessionID,
@@ -725,7 +808,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Subscribe to completion (experimental.idle) of a detached (`parentID: null`), `/btw`, peer, grandchild, or `ses_aut_*` session. Direct children (`parentID === currentSession`) already auto-report their final reply to the current session when idle, so a watch on a direct child is a safe no-op returning `coveredByNativeReport: true` instead of registering a duplicate watch.",
       input: WatchInputSchema,
       output: WatchOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
         const targetID = await hub.resolveTargetSessionID(context.sessionID, input.target)
         const staged = hub.getStagedSession(targetID)
@@ -769,16 +852,20 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
     editor.add({
       name: "interrupt",
       description:
-        "Interrupt a running subagent, `/btw` aside, `/sub` specialist, or peer session (`target`: sessionID or alias from `tools.session.peers`). Hierarchy jurisdiction: the root session governs its entire tree (descendants, `/btw`, `/sub`, and detached sessions spawned from it) and only touches external top-level peers when `allowPeer: true`; child and aside sessions may ONLY interrupt their own descendants or detached sessions they spawned. Recursively stops active descendants when `cascade` is true (default), discards unmaterialized staged IDs, and never interrupts self or ancestors.",
+        "Interrupt a running subagent, `/btw` aside, `/sub` specialist, or peer session (`target`: sessionID or alias from `tools.opencode.session.peers`). Hierarchy jurisdiction: the root session governs its entire tree (descendants, `/btw`, `/sub`, and detached sessions spawned from it) and only touches external top-level peers when `allowPeer: true`; child and aside sessions may ONLY interrupt their own descendants or detached sessions they spawned. Recursively stops active descendants when `cascade` is true (default), discards unmaterialized staged IDs, and never interrupts self or ancestors.",
       input: InterruptInputSchema,
       output: InterruptOutputSchema,
-      options: { namespace: "session", codemode: true, pinned: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true, pinned: true },
       execute: async (input, context) => {
-        const targetID = await hub.resolveTargetSessionID(context.sessionID, input.target)
+        const rawTarget = input.target?.trim() || input.sessionID?.trim() || ""
+        if (rawTarget.length === 0) {
+          throw new Error("tools.opencode.session.interrupt requires `target` (or `sessionID`)")
+        }
+        const targetID = await hub.resolveTargetSessionID(context.sessionID, rawTarget)
 
         // 1. Walk caller's ancestor chain to enforce self/ancestor guard and determine caller's root.
         if (targetID === context.sessionID) {
-          throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+          throw new Error("tools.opencode.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
         }
         const callerSession = await sessionApi.get({ sessionID: context.sessionID }).catch(() => null)
         const callerRootID = callerSession ? await hub.resolveRootSessionID(callerSession) : context.sessionID
@@ -789,12 +876,12 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         if (cursor) {
           const callerMeta = parseSessionMeta(cursor.metadata)
           if (callerMeta?.rootSessionID === targetID) {
-            throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+            throw new Error("tools.opencode.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
           }
         }
         while (cursor?.parentID && !callerVisited.has(cursor.parentID)) {
           if (cursor.parentID === targetID) {
-            throw new Error("tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
+            throw new Error("tools.opencode.session.interrupt cannot interrupt the calling session itself or any of its ancestors")
           }
           callerVisited.add(cursor.parentID)
           cursor = await sessionApi.get({ sessionID: cursor.parentID }).catch(() => null)
@@ -802,7 +889,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             const meta = parseSessionMeta(cursor.metadata)
             if (meta?.rootSessionID === targetID) {
               throw new Error(
-                "tools.session.interrupt cannot interrupt the calling session itself or any of its ancestors",
+                "tools.opencode.session.interrupt cannot interrupt the calling session itself or any of its ancestors",
               )
             }
           }
@@ -833,7 +920,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
           if (!stagedOwnedByCaller) {
             if (!isRootCaller) {
               throw new Error(
-                `tools.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
+                `tools.opencode.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
               )
             }
             const inCallerTree =
@@ -841,7 +928,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
               (await hub.resolveRootSessionIDByID(stagedSpec.spawnedBy)) === callerRootID
             if (!inCallerTree && input.allowPeer !== true) {
               throw new Error(
-                `tools.session.interrupt denied: staged session ${targetID} belongs to another session tree; pass allowPeer: true to interrupt external peers`,
+                `tools.opencode.session.interrupt denied: staged session ${targetID} belongs to another session tree; pass allowPeer: true to interrupt external peers`,
               )
             }
           }
@@ -871,7 +958,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
             spawnedBy === context.sessionID || (await isStrictDescendantOf(targetSession.parentID, context.sessionID))
           if (!allowedForNonRoot) {
             throw new Error(
-              `tools.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
+              `tools.opencode.session.interrupt denied: child/aside session ${context.sessionID} may only interrupt its own descendants or sessions it spawned (target=${targetID})`,
             )
           }
         } else {
@@ -883,7 +970,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
           }
           if (!belongsToRootTree && input.allowPeer !== true) {
             throw new Error(
-              `tools.session.interrupt denied: target ${targetID} belongs to an external session tree (root=${targetRootID}); pass allowPeer: true to interrupt external peers`,
+              `tools.opencode.session.interrupt denied: target ${targetID} belongs to an external session tree (root=${targetRootID}); pass allowPeer: true to interrupt external peers`,
             )
           }
         }
@@ -934,7 +1021,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "List sessions from the SQLite store with filtering by project (defaults to current project; pass '*' for all projects), parentID, archive/aside visibility, time bounds, and cursor pagination.",
       input: ListInputSchema,
       output: ListOutputSchema,
-      options: { namespace: "session", codemode: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true },
       execute: async (input) => {
         const reader = await getReader()
         const project = input.project === "*" ? undefined : (input.project ?? location.directory)
@@ -962,7 +1049,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Get quantitative overview of a session (metadata, lineage, aside info, message counts by type, token usage, and cost) without dumping transcript body.",
       input: InfoInputSchema,
       output: InfoOutputSchema,
-      options: { namespace: "session", codemode: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true },
       execute: async (input, context) => {
         const sessionID = await hub.resolveTargetSessionID(context.sessionID, input.sessionID)
         const reader = await getReader()
@@ -980,7 +1067,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Literal substring search across session transcripts with view filters (includeTools, includeReasoning, includeInjected, includeSystem, includeCompaction) and cursor pagination.",
       input: SearchInputSchema,
       output: SearchOutputSchema,
-      options: { namespace: "session", codemode: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true },
       execute: async (input, context) => {
         const reader = await getReader()
         const resolvedSessionID =
@@ -1023,7 +1110,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Remove completion watches registered by the current session for a target sessionID (or '*' to remove all watches for the current session).",
       input: UnwatchInputSchema,
       output: UnwatchOutputSchema,
-      options: { namespace: "session", codemode: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true },
       execute: async (input, context) => {
         const targetID =
           input.target === "*"
@@ -1049,7 +1136,7 @@ export async function registerSessionTools(options: RegisterSessionToolsOptions)
         "Synchronously wait until a target session becomes idle. Useful in Code Mode when a script needs downstream results before continuing.",
       input: WaitInputSchema,
       output: WaitOutputSchema,
-      options: { namespace: "session", codemode: true },
+      options: { namespace: SESSION_NAMESPACE, codemode: true },
       execute: async (input, context) => {
         const sessionID = await hub.resolveTargetSessionID(context.sessionID, input.sessionID)
         await sessionApi.wait({ sessionID })

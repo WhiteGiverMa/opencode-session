@@ -356,7 +356,7 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
         namespace: () => undefined,
         add: (tool) => {
           const ns = tool.options?.namespace
-          const id = ns ? `${ns}_${tool.name}` : tool.name
+          const id = ns ? `${ns.replaceAll(".", "_")}_${tool.name}` : tool.name
           registeredTools.set(id, {
             ...tool,
             id,
@@ -493,8 +493,8 @@ function createMockHarness(options: Record<string, unknown> = {}): MockHarness {
       }
     },
     invokeTool: async (name, input, sessionID, callerAgent) => {
-      const tool = registeredTools.get(`session_${name}`)
-      if (!tool) throw new Error(`Tool session_${name} not registered`)
+      const tool = registeredTools.get(`opencode_session_${name}`)
+      if (!tool) throw new Error(`Tool opencode_session_${name} not registered`)
       const resolvedAgent = callerAgent ?? sessions.get(sessionID)?.agent ?? "build"
       return tool.execute(input, makeToolContext(sessionID, resolvedAgent))
     },
@@ -1174,7 +1174,7 @@ describe("opencode-session server plugin", () => {
     expect(lastText()).toContain(
       "Your final assistant response at the end of this turn is automatically reported back to your parent session (ses_root)",
     )
-    expect(lastText()).toContain("Do NOT call tools.session.send to return your normal completion result")
+    expect(lastText()).toContain("Do NOT call tools.opencode.session.send to return your normal completion result")
 
     // a) Parent -> direct child, park: parked until the next turn, then reported back.
     await mock.invokeTool("send", { to: "ses_child", message: "later", delivery: "park" }, "ses_root")
@@ -1184,17 +1184,17 @@ describe("opencode-session server plugin", () => {
     // b) Root -> grandchild: reports go to the grandchild's own parent, not to root.
     await mock.invokeTool("send", { to: "ses_grandchild", message: "audit", delivery: "wake" }, "ses_root")
     expect(lastText()).toContain("natively reported to your own parent session (ses_child), NOT to ses_root")
-    expect(lastText()).toContain("Do NOT call tools.session.send to ses_child")
+    expect(lastText()).toContain("Do NOT call tools.opencode.session.send to ses_child")
     expect(lastText()).toContain(
-      "call tools.session.send to ses_root via Code Mode ONLY if ses_root genuinely requires a direct reply",
+      "call tools.opencode.session.send to ses_root via Code Mode ONLY if ses_root genuinely requires a direct reply",
     )
 
     // b) Sibling -> /sub aside whose parent is root: same different-parent branch.
     await mock.invokeTool("send", { to: "ses_sub", message: "hand off", delivery: "park" }, "ses_child")
     expect(lastText()).toContain("natively reported to your own parent session (ses_root), NOT to ses_child")
-    expect(lastText()).toContain("Do NOT call tools.session.send to ses_root")
+    expect(lastText()).toContain("Do NOT call tools.opencode.session.send to ses_root")
     expect(lastText()).toContain(
-      "call tools.session.send to ses_child via Code Mode ONLY if ses_child genuinely requires a direct reply",
+      "call tools.opencode.session.send to ses_child via Code Mode ONLY if ses_child genuinely requires a direct reply",
     )
 
     const expectNoNativeReport = (): void => {
@@ -1432,15 +1432,15 @@ describe("opencode-session server plugin", () => {
     const standardNames = ["list", "info", "search", "unwatch", "wait"]
 
     for (const name of pinnedNames) {
-      const tool = mock.registeredTools.get(`session_${name}`)
+      const tool = mock.registeredTools.get(`opencode_session_${name}`)
       expect(tool).toBeDefined()
-      expect(tool?.options).toEqual({ namespace: "session", codemode: true, pinned: true })
+      expect(tool?.options).toEqual({ namespace: "opencode.session", codemode: true, pinned: true })
     }
 
     for (const name of standardNames) {
-      const tool = mock.registeredTools.get(`session_${name}`)
+      const tool = mock.registeredTools.get(`opencode_session_${name}`)
       expect(tool).toBeDefined()
-      expect(tool?.options).toEqual({ namespace: "session", codemode: true })
+      expect(tool?.options).toEqual({ namespace: "opencode.session", codemode: true })
     }
 
     // Exercise wait, list, info, read, search, peers
@@ -1593,7 +1593,7 @@ describe("opencode-session server plugin", () => {
     expect(disabledMock.registeredTools.has("session_send")).toBe(false)
   })
 
-  test("tools.session.create stages ID without persisting empty session until first send, and send({ create }) spawns inline", async () => {
+  test("tools.opencode.session.create stages ID without persisting empty session until first send, and send({ create }) spawns inline", async () => {
     const mock = createMockHarness()
     mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Root", agent: "meidocho" }))
     await createSessionServer(mock.ctx, { reader: createMockReader() })
@@ -1663,10 +1663,10 @@ describe("opencode-session server plugin", () => {
     expect(mock.sessions.get(inlineSent.output.toSessionID)?.title).toBe("Review auth design")
     expect(mock.sessions.get(inlineSent.output.toSessionID)?.parentID).toBe("ses_root")
     expect(mock.deliveries.at(-1)?.input.text).toContain("automatically reported back to your parent session (ses_root)")
-    expect(mock.deliveries.at(-1)?.input.text).toContain("Do NOT call tools.session.send to return your normal completion result")
+    expect(mock.deliveries.at(-1)?.input.text).toContain("Do NOT call tools.opencode.session.send to return your normal completion result")
   })
 
-  test("tools.session.interrupt cascades descendants, honors alias/resume/cascade:false, discards staged IDs, and guards self/ancestors", async () => {
+  test("tools.opencode.session.interrupt cascades descendants, honors alias/resume/cascade:false, discards staged IDs, and guards self/ancestors", async () => {
     const mock = createMockHarness()
     mock.sessions.set(
       "ses_root",
@@ -2272,5 +2272,89 @@ describe("opencode-session server plugin", () => {
     }
     expect(exploreErr).toBeInstanceOf(Error)
     expect((exploreErr as Error).message).toContain('agent "explore" is not allowed to create child sessions')
+  })
+
+  test("converges onto native opencode.session namespace, overrides overlapping tools, removes opencode_session_prompt, and preserves rename/move", async () => {
+    const mock = createMockHarness()
+    mock.sessions.set("ses_root", makeSessionInfo({ id: "ses_root", title: "Main", agent: "build" }))
+    mock.sessions.set("ses_child", makeSessionInfo({ id: "ses_child", parentID: "ses_root", title: "Child", agent: "explore", busy: 1200 }))
+
+    // Simulate OpenCode v2.6.3 pre-registered native opencode.session.* tools
+    const nativeTool = (name: string) => ({
+      id: `opencode_session_${name}`,
+      name,
+      description: `Native ${name}`,
+      input: Schema.Struct({}),
+      options: { namespace: "opencode.session", codemode: true },
+      execute: async () => ({ output: { native: true }, content: `native ${name}` }),
+    })
+    for (const name of ["create", "prompt", "interrupt", "search", "read", "rename", "move"]) {
+      mock.registeredTools.set(`opencode_session_${name}`, nativeTool(name))
+    }
+
+    const reader = createMockReader()
+    await createSessionServer(mock.ctx, { reader })
+
+    // Duplicate native prompt tool is removed; rename & move stay untouched
+    expect(mock.removedTools).toContain("opencode_session_prompt")
+    expect(mock.registeredTools.has("opencode_session_prompt")).toBe(false)
+    expect(mock.registeredTools.get("opencode_session_rename")?.description).toBe("Native rename")
+    expect(mock.registeredTools.get("opencode_session_move")?.description).toBe("Native move")
+
+    // Overlapping native tools are replaced by o3p extended versions (no legacy session_* duplicates)
+    expect(mock.registeredTools.has("session_create")).toBe(false)
+    expect(mock.registeredTools.has("session_send")).toBe(false)
+    for (const name of ["create", "interrupt", "search", "read"]) {
+      const reg = mock.registeredTools.get(`opencode_session_${name}`)
+      expect(reg).toBeDefined()
+      expect(reg?.description).not.toBe(`Native ${name}`)
+    }
+
+    // create accepts native-style string model "provider/model#variant" and inline `prompt`
+    const created = (await mock.invokeTool(
+      "create",
+      {
+        agent: "explore",
+        model: "openai/gpt-5.4#high",
+        title: "Inline Prompt Child",
+        prompt: "Inspect the config and report back.",
+      },
+      "ses_root",
+    )) as {
+      output: {
+        sessionID: string
+        staged: boolean
+        model: { providerID: string; id: string; variant?: string } | null
+      }
+    }
+    expect(created.output.staged).toBe(false)
+    expect(created.output.model).toEqual({ providerID: "openai", id: "gpt-5.4", variant: "high" })
+    expect(mock.deliveries.at(-1)?.input.sessionID).toBe(created.output.sessionID)
+    expect(mock.deliveries.at(-1)?.input.text).toContain("Inspect the config and report back.")
+
+    // interrupt accepts native-style `{ sessionID }` alias in addition to `{ target }`
+    const interrupted = (await mock.invokeTool(
+      "interrupt",
+      { sessionID: "ses_child" },
+      "ses_root",
+    )) as { output: { targetID: string; interrupted: boolean } }
+    expect(interrupted.output.targetID).toBe("ses_child")
+    expect(interrupted.output.interrupted).toBe(true)
+
+    // System prompt uses tools.opencode.session.* and never contains `session_move`
+    const ctxEvent: SessionHooks["context"] = {
+      sessionID: asSessionID("ses_root"),
+      agent: asAgentID("build"),
+      model: asModelRef("openai", "gpt-5"),
+      system: [],
+      messages: [],
+      options: {},
+      tools: { execute: { description: "code mode", input: {} } },
+    }
+    await mock.fireHook("context", ctxEvent)
+    const sys = ctxEvent.system.map((p) => p.text).join("\n")
+    expect(sys).toContain("tools.opencode.session.*")
+    expect(sys).not.toContain("tools.session.")
+    expect(sys).not.toContain("session_move")
   })
 })

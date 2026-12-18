@@ -288,7 +288,7 @@ async function main() {
     assert.equal(ourPlugin.features.tui, true, "tui feature should be true")
     console.log("[pass] 1. plugin activated with server=true & tui=true")
 
-    // Case 2: Main session sees pinned Code Mode tools.session.* inline + <o3p-session-os>
+    // Case 2: Main session sees pinned Code Mode tools.opencode.session.* inline + <o3p-session-os>
     // AND executes Code Mode script calling create -> send -> watch -> peers -> read!
     const rootSession = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Root Main" })).json.data
 
@@ -303,37 +303,37 @@ async function main() {
             args: {
               code: `
                 // 1) Habitual UNGUARDED create -> watch -> send -> wait on a direct child.
-                const direct = await tools.session.create({ agent: "explore", title: "QA Direct Staged" });
-                const directWatch = await tools.session.watch({ target: direct.sessionID, once: true });
-                const directSend = await tools.session.send({
+                const direct = await tools.opencode.session.create({ agent: "explore", title: "QA Direct Staged" });
+                const directWatch = await tools.opencode.session.watch({ target: direct.sessionID, once: true });
+                const directSend = await tools.opencode.session.send({
                   to: direct.sessionID,
                   message: "QA_CASE=direct_child_worker Report staged child",
                   delivery: "wake"
                 });
-                await tools.session.wait({ sessionID: direct.sessionID });
+                await tools.opencode.session.wait({ sessionID: direct.sessionID });
 
                 // 2) Inline send({ create }) -> watch -> wait: direct child watch is still a covered no-op.
-                const inline = await tools.session.send({
+                const inline = await tools.opencode.session.send({
                   create: { agent: "explore", title: "QA Direct Inline" },
                   message: "QA_CASE=direct_child_inline Report inline child",
                   delivery: "wake"
                 });
-                const inlineWatch = await tools.session.watch({ target: inline.toSessionID, once: true });
-                await tools.session.wait({ sessionID: inline.toSessionID });
+                const inlineWatch = await tools.opencode.session.watch({ target: inline.toSessionID, once: true });
+                await tools.opencode.session.wait({ sessionID: inline.toSessionID });
 
                 // 3) Detached session (parentID: null): watch delivers a real completion notice.
-                const detached = await tools.session.create({ agent: "explore", title: "QA Detached", parentID: null });
-                const detachedWatch = await tools.session.watch({ target: detached.sessionID, once: true, delivery: "park" });
-                const sent = await tools.session.send({
+                const detached = await tools.opencode.session.create({ agent: "explore", title: "QA Detached", parentID: null });
+                const detachedWatch = await tools.opencode.session.watch({ target: detached.sessionID, once: true, delivery: "park" });
+                const sent = await tools.opencode.session.send({
                   to: detached.sessionID,
                   message: "QA_CASE=child_worker Compute 6*7",
                   delivery: "wake"
                 });
-                await tools.session.wait({ sessionID: detached.sessionID });
+                await tools.opencode.session.wait({ sessionID: detached.sessionID });
 
-                const peerInfo = await tools.session.peers({});
-                const sliced = await tools.session.read({ sessionID: detached.sessionID, offset: -5, limit: 5 });
-                const listOut = await tools.session.list({});
+                const peerInfo = await tools.opencode.session.peers({});
+                const sliced = await tools.opencode.session.read({ sessionID: detached.sessionID, offset: -5, limit: 5 });
+                const listOut = await tools.opencode.session.list({});
                 return {
                   directCovered: directWatch.coveredByNativeReport,
                   inlineCovered: inlineWatch.coveredByNativeReport,
@@ -360,17 +360,17 @@ async function main() {
     const mainCap = captures.find((c) => c.caseName === "codemode_e2e")
     assert(mainCap, "captured main session request")
     for (const pinnedName of [
-      "tools.session.peers",
-      "tools.session.send",
-      "tools.session.read",
-      "tools.session.create",
-      "tools.session.watch",
-      "tools.session.interrupt",
+      "tools.opencode.session.peers",
+      "tools.opencode.session.send",
+      "tools.opencode.session.read",
+      "tools.opencode.session.create",
+      "tools.opencode.session.watch",
+      "tools.opencode.session.interrupt",
     ]) {
       assert(mainCap.system.includes(pinnedName), `Code Mode catalog should inline pinned signature ${pinnedName}`)
     }
     assert(mainCap.system.includes("<o3p-session-os>"), "system prompt should include <o3p-session-os> guidance")
-    console.log("[pass] 2. pinned tools.session.* signatures & <o3p-session-os> exposed inline in Code Mode")
+    console.log("[pass] 2. pinned tools.opencode.session.* signatures & <o3p-session-os> exposed inline in Code Mode")
 
     const mainSecondCap = captures.filter((c) => c.caseName === "codemode_e2e").at(-1)
     const toolResultMsg = mainSecondCap.messages.find((m) => m.role === "tool")
@@ -497,7 +497,7 @@ async function main() {
     )
     console.log("[pass] 8. handoff(delivery='park') queues into idle root inbox with 0 extra model turns")
 
-    // Case 6: tools.session.interrupt stops a live streaming subagent child via alias & delivers cancelled report!
+    // Case 6: tools.opencode.session.interrupt stops a live streaming subagent child via alias & delivers cancelled report!
     const interruptRoot = (await api("/api/session", "POST", { location: { directory: dirs.project }, title: "Interrupt Main" })).json.data
     plans.set("hanging_subagent", [{ hang: "subagent_1" }])
     plans.set("interrupt_driver", [
@@ -520,10 +520,10 @@ async function main() {
             name: "execute",
             args: {
               code: `
-                const tree = await tools.session.peers({});
+                const tree = await tools.opencode.session.peers({});
                 const child = tree.peers.find((p) => p.relation === "subagent");
-                const out = await tools.session.interrupt({ target: child.alias });
-                await tools.session.wait({ sessionID: child.sessionID });
+                const out = await tools.opencode.session.interrupt({ target: child.alias });
+                await tools.opencode.session.wait({ sessionID: child.sessionID });
                 return { alias: child.alias, statusBefore: child.status, out };
               `,
             },
@@ -545,7 +545,7 @@ async function main() {
     const finalInterruptTexts = (finalInterruptCap?.messages ?? []).map(messageText).join("\n")
     assert(
       finalInterruptTexts.includes('"interrupted":true') || finalInterruptTexts.includes('"interrupted": true'),
-      `tools.session.interrupt should report interrupted=true, got: ${finalInterruptTexts}`,
+      `tools.opencode.session.interrupt should report interrupted=true, got: ${finalInterruptTexts}`,
     )
     const rootInboxOrHistory = [
       finalInterruptTexts,
@@ -556,7 +556,7 @@ async function main() {
       rootInboxOrHistory.includes('state="cancelled"') || rootInboxOrHistory.includes("Subagent cancelled"),
       "interrupted subagent must settle as cancelled without hanging",
     )
-    console.log("[pass] 9. tools.session.interrupt aborts a live streaming subagent by alias & settles state=\"cancelled\"")
+    console.log("[pass] 9. tools.opencode.session.interrupt aborts a live streaming subagent by alias & settles state=\"cancelled\"")
 
     // Case 7: Guardrails on creation (create & send({ create })) — missing agent rejected,
     // subagent allowlist (general -> explore allowed, general -> general/build denied),
@@ -572,31 +572,31 @@ async function main() {
               code: `
                 let missingErr = null;
                 try {
-                  await tools.session.send({ create: { title: "Missing Agent" }, message: "nope" });
+                  await tools.opencode.session.send({ create: { title: "Missing Agent" }, message: "nope" });
                 } catch (err) {
                   missingErr = String(err?.message ?? err);
                 }
                 let spawnPrimaryErr = null;
                 try {
-                  await tools.session.create({ agent: "build", title: "Sub Spawn Build" });
+                  await tools.opencode.session.create({ agent: "build", title: "Sub Spawn Build" });
                 } catch (err) {
                   spawnPrimaryErr = String(err?.message ?? err);
                 }
                 let inlinePrimaryErr = null;
                 try {
-                  await tools.session.send({ create: { agent: "build", title: "Sub Inline Build" }, message: "nope" });
+                  await tools.opencode.session.send({ create: { agent: "build", title: "Sub Inline Build" }, message: "nope" });
                 } catch (err) {
                   inlinePrimaryErr = String(err?.message ?? err);
                 }
                 let spawnGeneralErr = null;
                 try {
-                  await tools.session.create({ agent: "general", title: "Sub Spawn General" });
+                  await tools.opencode.session.create({ agent: "general", title: "Sub Spawn General" });
                 } catch (err) {
                   spawnGeneralErr = String(err?.message ?? err);
                 }
                 // general IS allowed to create explore (default allowlist)
-                const subExplore = await tools.session.create({ agent: "explore", title: "Allowed Explore" });
-                const toRoot = await tools.session.send({ to: "root", message: "mesh ping to root", delivery: "park" });
+                const subExplore = await tools.opencode.session.create({ agent: "explore", title: "Allowed Explore" });
+                const toRoot = await tools.opencode.session.send({ to: "root", message: "mesh ping to root", delivery: "park" });
                 return { missingErr, spawnPrimaryErr, inlinePrimaryErr, spawnGeneralErr, subExploreAgent: subExplore.agent, toRootSessionID: toRoot.toSessionID };
               `,
             },
@@ -614,22 +614,22 @@ async function main() {
               code: `
                 let primaryMissingErr = null;
                 try {
-                  await tools.session.create({ title: "No Agent" });
+                  await tools.opencode.session.create({ title: "No Agent" });
                 } catch (err) {
                   primaryMissingErr = String(err?.message ?? err);
                 }
                 // Primary caller CAN create another primary-agent session (e.g. build -> build).
-                const peerPrimary = await tools.session.create({ agent: "build", parentID: null, title: "Peer Primary" });
+                const peerPrimary = await tools.opencode.session.create({ agent: "build", parentID: null, title: "Peer Primary" });
                 // Spawn a general subagent (which has execute) to verify allowlist, primary block, and mesh send({ to: "root" }).
-                const sub = await tools.session.send({
+                const sub = await tools.opencode.session.send({
                   create: { agent: "general", title: "Guard Probe Sub" },
                   message: "QA_CASE=sub_guard_probe Run guardrail checks",
                   delivery: "wake"
                 });
-                await tools.session.wait({ sessionID: sub.toSessionID });
+                await tools.opencode.session.wait({ sessionID: sub.toSessionID });
                 // Omitted offset with limit=1 must return the newest message (SUB_GUARD_PROBE_DONE), not the opening message.
-                const tailOne = await tools.session.read({ sessionID: sub.toSessionID, limit: 1 });
-                const subSlice = await tools.session.read({ sessionID: sub.toSessionID, offset: -4, limit: 4, includeTools: true });
+                const tailOne = await tools.opencode.session.read({ sessionID: sub.toSessionID, limit: 1 });
+                const subSlice = await tools.opencode.session.read({ sessionID: sub.toSessionID, offset: -4, limit: 4, includeTools: true });
                 return {
                   primaryMissingErr,
                   peerPrimaryAgent: peerPrimary.agent,
@@ -668,8 +668,8 @@ async function main() {
     )
     const subJoined = guardResult.subToolTexts.join("\n")
     assert(subJoined.includes("create.agent: Missing key"), `missing agent on send({create}) must fail schema validation: ${subJoined}`)
-    assert(subJoined.includes("tools.session.create denied: caller general (mode=subagent)"), `subagent creating primary via create must be denied: ${subJoined}`)
-    assert(subJoined.includes("tools.session.send denied: caller general (mode=subagent)"), `subagent creating primary via send({create}) must be denied: ${subJoined}`)
+    assert(subJoined.includes("tools.opencode.session.create denied: caller general (mode=subagent)"), `subagent creating primary via create must be denied: ${subJoined}`)
+    assert(subJoined.includes("tools.opencode.session.send denied: caller general (mode=subagent)"), `subagent creating primary via send({create}) must be denied: ${subJoined}`)
     assert(subJoined.includes('subagent general cannot create'), `general creating general must be denied by allowlist: ${subJoined}`)
     assert(subJoined.includes('subExploreAgent') && subJoined.includes('explore'), `general creating explore must succeed: ${subJoined}`)
     assert(subJoined.includes(guardRoot.id), `subagent mesh send({ to: "root" }) must remain allowed: ${subJoined}`)
